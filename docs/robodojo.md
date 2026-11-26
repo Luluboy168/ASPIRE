@@ -41,14 +41,28 @@ before relying on it.
 
 Isaac Sim 5.1 is validated on the 580 driver branch; on newer drivers its RTX renderer crashes in
 `librtx.scenedb` at the first rendered frame, whatever the GPU selection. On such hosts RoboDojo
-runs on Isaac Sim 6.2 with RoboDojo's own Isaac Lab 2.3 fork, in a separate environment:
+runs on Isaac Sim 6.2 with RoboDojo's own Isaac Lab 2.3 fork, in a separate environment.
+`scripts/robodojo/setup_isaacsim6.sh` installs it beside this checkout (RoboDojo, conda env,
+SAM3 venv, insert_tubes assets) from the official indexes, with the remaining packages at the
+versions in `scripts/robodojo/requirements-isaacsim6.lock`; `scripts/robodojo/env.sh` sets up a
+shell for it:
+
+```bash
+bash scripts/robodojo/setup_isaacsim6.sh               # once; re-running skips finished steps
+source /abs/path/to/ASPIRE/scripts/robodojo/env.sh     # every shell (absolute path: $HOME can differ per node)
+```
+
+The SAM3 weights are gated on Hugging Face; log in (`hf auth login`) with an account that accepted
+the SAM3 license before starting the service. What the script sets up:
+
 
 - conda env with Python 3.12, `isaacsim[all,extscache]==6.2.0.0`, torch 2.11 (cu130) and
   `numpy==2.3.1` (Isaac Sim 6.2's pin; Isaac Lab 2.3's requirements pull numpy 1.26, which breaks
   SciPy and OpenCV, so reinstall 2.3.1 after it);
-- RoboDojo on branch `isaacsim6` (a worktree of the pinned checkout): small compatibility changes
-  that keep Isaac Sim 5.1 working, and the IsaacLab submodule at branch `robodojo-isaacsim6`
-  (the fork plus one guard for the removed PhysX deformable-body schema);
+- RoboDojo on branch `isaacsim6` of `Luluboy168/RoboDojo` (pinned commit + small compatibility changes
+  that keep Isaac Sim 5.1 working), with the IsaacLab submodule at branch `robodojo-isaacsim6` of
+  `Luluboy168/IsaacLab-robodojo` (RoboDojo's fork plus one guard for the removed PhysX
+  deformable-body schema);
 - Isaac Lab 2.3 installed editable in compat mode (`pip install -e <source>/<pkg> --no-deps
   --config-settings editable_mode=compat`); uv's import-hook editable installs leave Isaac Lab
   packages empty under Kit;
