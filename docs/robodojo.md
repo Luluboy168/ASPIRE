@@ -29,6 +29,11 @@ died is re-run in a fresh process; `CAP_HARNESS_ROBODOJO_BATCH=fresh` runs every
 For `run_validation.py`, `--workers 2` (or more) routes the sweep through `run-batch` and so
 through the long-lived worker; `--workers 1` starts a fresh `cap-harness run` per seed.
 
+On a node with several GPUs, set `CAP_HARNESS_ROBODOJO_GPUS` to the cards to use (for example
+`0,1`): `run-batch` then runs one long-lived worker per listed GPU, each seeing only its own card,
+and `--workers` is capped at the number listed. SAM3 can share GPU 0 with one simulator (about
+18.6 GB together); never put two simulators on one 24 GB card.
+
 ## Semantics
 
 Arms are `primary` (left, base at world `(-0.3, -0.45, 0.765)`) and `secondary` (right, base at

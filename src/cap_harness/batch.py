@@ -28,7 +28,9 @@ interpreter, so a RoboDojo worker keeps one Isaac app and one environment for
 the whole run and resets it to each seed's layout -- what RoboDojo's own
 evaluation loop does -- instead of rebuilding per seed. Seeds are grouped by
 seed folder (``seed // 100``), because one environment serves one folder. At
-most ``ROBODOJO_MAX_WORKERS`` workers run at once (one on a 24 GB GPU). A seed
+most ``ROBODOJO_MAX_WORKERS`` workers run at once (one on a 24 GB GPU), unless
+``CAP_HARNESS_ROBODOJO_GPUS`` lists GPUs: then one worker per listed GPU, each
+seeing only its own card through ``CUDA_VISIBLE_DEVICES``. A seed
 whose worker died is re-run in a fresh ``cap-harness run`` process.
 Set ``CAP_HARNESS_ROBODOJO_BATCH=fresh`` to run every seed in a fresh process.
 """
@@ -256,6 +258,14 @@ FRESH_PROCESS_BENCHMARKS = frozenset({"robodojo"})
 #: so one worker at a time. Raise only on a larger GPU, after checking the outcomes.
 ROBODOJO_MAX_WORKERS = 1
 ROBODOJO_BATCH_MODE_VAR = "CAP_HARNESS_ROBODOJO_BATCH"
+#: Comma-separated GPU indices, e.g. "0,1": one RoboDojo worker per GPU.
+ROBODOJO_GPUS_VAR = "CAP_HARNESS_ROBODOJO_GPUS"
+
+
+def robodojo_gpus() -> list[str]:
+    """GPUs listed in ``CAP_HARNESS_ROBODOJO_GPUS`` (empty: the default single worker)."""
+    raw = os.environ.get(ROBODOJO_GPUS_VAR, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 #: How a fresh-process seed is launched; a test substitutes a fake.
 DEFAULT_RUN_COMMAND: tuple[str, ...] = (
@@ -382,6 +392,7 @@ def _run_robodojo_persistent(
     fresh_command: Sequence[str],
     worker_command: Sequence[str],
     record: Any,
+    gpus: Sequence[str] = (),
 ) -> None:
     """Run jobs in up to ``workers`` long-lived processes per seed folder; re-run losses fresh."""
     import tempfile
@@ -402,10 +413,15 @@ def _run_robodojo_persistent(
                 results_file.write_text("", encoding="utf-8")
                 worker_log = log_dir / f"worker_folder{band}_{index}.log"
                 stream = worker_log.open("w", encoding="utf-8")
+                worker_env = None
+                if gpus:
+                    worker_env = dict(os.environ)
+                    worker_env["CUDA_VISIBLE_DEVICES"] = gpus[index % len(gpus)]
                 process = subprocess.Popen(
                     [*worker_command, str(jobs_file), str(results_file)],
                     stdout=stream,
                     stderr=subprocess.STDOUT,
+                    env=worker_env,
                 )
                 running.append((process, stream, queue, results_file))
             for process, stream, queue, results_file in running:
@@ -570,19 +586,23 @@ def run_seeds(
             for job in jobs:
                 record(_run_seed_fresh_process(job, command))
             return collected
-        if workers > ROBODOJO_MAX_WORKERS:
+        gpus = robodojo_gpus()
+        limit = len(gpus) if gpus else ROBODOJO_MAX_WORKERS
+        if workers > limit:
             print(
-                f"run-batch: {benchmark} runs at most {ROBODOJO_MAX_WORKERS} simulators at once; "
-                f"using {ROBODOJO_MAX_WORKERS} instead of --workers {workers}",
+                f"run-batch: {benchmark} runs at most {limit} simulator(s) at once "
+                f"({'one per GPU in ' + ROBODOJO_GPUS_VAR if gpus else 'one per 24 GB GPU'}); "
+                f"using {limit} instead of --workers {workers}",
                 flush=True,
             )
         _run_robodojo_persistent(
             jobs,
-            min(workers, ROBODOJO_MAX_WORKERS),
+            min(workers, limit),
             logs,
             command,
             tuple(worker_command) if worker_command is not None else ROBODOJO_WORKER_COMMAND,
             record,
+            gpus,
         )
         collected.sort(key=lambda result: result.seed)
         return collected
@@ -673,6 +693,7 @@ __all__ = [
     "DEFAULT_RECYCLE_AFTER",
     "FRESH_PROCESS_BENCHMARKS",
     "ROBODOJO_MAX_WORKERS",
+    "robodojo_gpus",
     "robodojo_worker_main",
     "DEFAULT_RUNNER",
     "SeedResult",

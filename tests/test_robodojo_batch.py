@@ -155,3 +155,41 @@ def test_unknown_benchmark_still_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         run_seeds(benchmark="behavior", suite="s", task_id=0, program_path=_program(tmp_path),
                   output_root=tmp_path, seeds=[1])
+
+
+FAKE_GPU_WORKER = r"""
+import json, os, sys
+jobs_path, results_path = sys.argv[1:3]
+gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "unset")
+with open(results_path, "a") as out:
+    for index, job in enumerate(json.load(open(jobs_path))):
+        out.write(json.dumps({
+            "seed": job["seed"], "ok": True, "run_dir": f"/fake/{job['seed']}/gpu{gpu}",
+            "program_ok": True, "task_success": False, "termination_reason": "program_completed",
+            "wall_s": 1.0, "worker_pid": os.getpid(), "worker_seed_index": index,
+            "max_rss_mb": 0.0, "error": None,
+        }) + "\n")
+os._exit(0)
+"""
+
+
+def test_listed_gpus_get_one_worker_each(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CAP_HARNESS_ROBODOJO_BATCH", raising=False)
+    monkeypatch.setenv("CAP_HARNESS_ROBODOJO_GPUS", "0, 1")
+    worker = tmp_path / "gpu_worker.py"
+    worker.write_text(FAKE_GPU_WORKER)
+    results = run_seeds(
+        benchmark="robodojo",
+        suite="insert_tubes",
+        task_id=0,
+        program_path=_program(tmp_path),
+        output_root=tmp_path / "out",
+        seeds=[101, 102, 103, 104, 105],
+        workers=8,                                     # capped at the two listed GPUs
+        flat_layout=True,
+        log_dir=tmp_path / "logs",
+        worker_command=(sys.executable, str(worker)),
+    )
+    gpu_of = {r.seed: r.run_dir.rsplit("gpu", 1)[1] for r in results}
+    assert gpu_of == {101: "0", 102: "1", 103: "0", 104: "1", 105: "0"}
+    assert len({r.worker_pid for r in results}) == 2
