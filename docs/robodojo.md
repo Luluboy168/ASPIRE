@@ -32,7 +32,7 @@ through the long-lived worker; `--workers 1` starts a fresh `cap-harness run` pe
 On a node with several GPUs, set `CAP_HARNESS_ROBODOJO_GPUS` to the cards to use (for example
 `0,1`): `run-batch` then runs one long-lived worker per listed GPU, each seeing only its own card,
 and `--workers` is capped at the number listed. SAM3 can share GPU 0 with one simulator (about
-18.6 GB together on Isaac Sim 5.1). On Isaac Sim 6.2 a simulator takes about 7.5 GB on the GPU and
+18.6 GB together on Isaac Sim 5.1). Kit's renderer is not limited by `CUDA_VISIBLE_DEVICES`, so the harness points it at the same GPU index (`--/renderer/activeGpu`); without that a worker on a multi-GPU node renders on GPU 0 and fails with `omni.rtx: No device could be created`. Two workers on two RTX 3090s ran 4/4 seeds both over ssh and inside a Slurm job. On Isaac Sim 6.2 a simulator takes about 7.5 GB on the GPU and
 10-14 GB of host memory; listing a GPU twice (`0,0`) ran two workers plus SAM3 on one RTX 3090 at
 an 18.5 GB peak with the motion smoke program, but real programs plan far more, so check memory
 before relying on it.

@@ -101,6 +101,9 @@ def launch_app(*, gpu_id: int | None = None) -> Any:
     # One simulator renders on one GPU. With several GPUs present, Kit's multi-GPU renderer
     # crashed in librtx.scenedb at the first rendered frame (Isaac Sim 5.1, driver 610).
     args.kit_args = ((getattr(args, "kit_args", None) or "") + " " + MULTI_GPU_OFF).strip()
+    render_gpu = _render_gpu_index()
+    if render_gpu is not None:
+        args.kit_args += f" --/renderer/activeGpu={render_gpu}"
     saved_argv = list(sys.argv)
     sys.argv = saved_argv[:1]  # Kit parses sys.argv and rejects unknown flags.
     try:
@@ -110,6 +113,19 @@ def launch_app(*, gpu_id: int | None = None) -> Any:
     _enable_core_extensions()
     _alias_moved_modules()
     return _SIMULATION_APP
+
+
+def _render_gpu_index() -> int | None:
+    """The renderer GPU matching the one CUDA device this process sees.
+
+    ``CUDA_VISIBLE_DEVICES`` limits CUDA but not Vulkan, so with several GPUs on the node Kit's
+    renderer would pick GPU 0 while physics runs on another card (``omni.rtx: No device could be
+    created``). When one GPU is selected by index, render on that index as well.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if visible.isdigit():
+        return int(visible)
+    return None
 
 
 def _deprecated_extension_folder() -> str | None:
