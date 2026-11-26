@@ -1087,3 +1087,8 @@ def test_nearest_equivalent_leaves_in_limit_goal_alone() -> None:
     planner, _ = make_planner(StubAdapter())
     goal = np.array([0.5, 1.0, 1.0, 0.0, 0.0, 0.0])
     np.testing.assert_allclose(planner.nearest_equivalent("primary", np.zeros(6), goal), goal)
+
+
+def test_caller_horizon_never_extends_the_official_step_limit() -> None:
+    _, env, _ = make_adapter(horizon=1000)
+    assert env.step_lim == 500

@@ -272,7 +272,10 @@ class RoboDojoAdapter:
         self._success_latched = False
         self._success_observed_step = None
         self._obs_cache = None
-        env.step_lim = int(self.horizon if self.horizon is not None else metadata.horizon)
+        # RoboDojo's own step limit is the task's; a caller's horizon (for example a generic
+        # --max-steps 1000 from a LIBERO-oriented script) may shorten it but never extend it.
+        official = int(metadata.horizon)
+        env.step_lim = official if self.horizon is None else min(self.horizon, official)
         np.random.seed(seed)
         from utils.cluttered_generator import UnStableError
 

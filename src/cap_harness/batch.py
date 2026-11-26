@@ -23,6 +23,9 @@ independent of what its worker ran before it:
 
 Only LIBERO-Pro and Robosuite support worker reuse. BEHAVIOR tears down its
 Isaac runtime on close and must keep using one fresh process per episode.
+RoboDojo (also Isaac) is accepted, but each of its seeds runs as its own
+``cap-harness run`` child process, one at a time: Isaac can start only once per
+interpreter, may end the process while closing, and one GPU holds one simulator.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import subprocess
 import sys
 import time
 import traceback
@@ -239,6 +243,94 @@ def _run_seed(job: dict[str, Any]) -> dict[str, Any]:
     ).to_dict()
 
 
+#: Benchmarks whose seeds must each run in a brand-new process, sequentially.
+FRESH_PROCESS_BENCHMARKS = frozenset({"robodojo"})
+
+#: How a fresh-process seed is launched; a test substitutes a fake.
+DEFAULT_RUN_COMMAND: tuple[str, ...] = (
+    sys.executable,
+    "-c",
+    "import sys; from cap_harness.cli import main; sys.exit(main(sys.argv[1:]))",
+)
+
+
+def _seed_run_dirs(job: dict[str, Any]) -> list[Path]:
+    root = Path(job["output_root"])
+    seed_dir = f"{int(job['seed']):04d}"
+    pattern = f"{seed_dir}/run-*" if job["flat_layout"] else f"*/*/*/{seed_dir}/run-*"
+    return sorted(path for path in root.glob(pattern) if path.is_dir())
+
+
+def _run_seed_fresh_process(job: dict[str, Any], command: Sequence[str]) -> dict[str, Any]:
+    """Run one seed as its own ``cap-harness run`` process. Never raises.
+
+    The run directory is found on disk (the newest one for this seed that did not exist before
+    the child started), not from the child's ``run:`` line: Isaac often ends the process while
+    closing, before the CLI prints it. The result comes from that run's ``outcome.json``.
+    """
+    seed = int(job["seed"])
+    log_path = Path(job["log_path"])
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    before = set(_seed_run_dirs(job))
+    argv = [
+        *command,
+        "run",
+        "--benchmark", job["benchmark"],
+        "--suite", job["suite"],
+        "--task-id", str(job["task_id"]),
+        "--seed", str(seed),
+        "--program", job["program_path"],
+        "--output-root", job["output_root"],
+        "--max-steps", str(job["max_steps"]),
+        "--camera-width", str(job["camera_width"]),
+        "--camera-height", str(job["camera_height"]),
+        "--init-mode", job["init_mode"],
+    ]
+    if job["flat_layout"]:
+        argv.append("--flat-run-dir")
+    if not job["capture_videos"]:
+        argv.append("--no-videos")
+    started = time.monotonic()
+    run_dir: str | None = None
+    program_ok: bool | None = None
+    task_success: bool | None = None
+    termination_reason: str | None = None
+    error: str | None = None
+    pid = 0
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+            pid = process.pid
+            returncode = process.wait()
+        new_runs = [path for path in _seed_run_dirs(job) if path not in before]
+        outcome_path = new_runs[-1] / "outcome.json" if new_runs else None
+        if outcome_path is not None and outcome_path.is_file():
+            outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+            run_dir = str(outcome_path.parent)
+            program_ok = outcome.get("program_ok")
+            task_success = outcome.get("task_success")
+            termination_reason = outcome.get("termination_reason")
+        else:
+            error = f"no outcome.json (exit code {returncode}); see {log_path}"
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # a bad seed must not end the sweep
+        error = f"{type(exc).__name__}: {exc}"
+    return SeedResult(
+        seed=seed,
+        ok=run_dir is not None,
+        run_dir=run_dir,
+        program_ok=program_ok,
+        task_success=task_success,
+        termination_reason=termination_reason,
+        wall_s=round(time.monotonic() - started, 3),
+        worker_pid=pid,
+        worker_seed_index=0,
+        max_rss_mb=0.0,
+        error=error,
+    ).to_dict()
+
+
 @contextlib.contextmanager
 def _captured_output(stream: Any) -> Iterator[None]:
     """Point fds 1 and 2 at a log file, so the simulator's C-level output lands there too.
@@ -274,6 +366,10 @@ def _task_horizon(benchmark: str, suite: str, task_id: int) -> int:
         from cap_harness.robosuite.registry import RobosuiteTaskRegistry
 
         stated = RobosuiteTaskRegistry().resolve(suite, task_id).horizon
+    elif benchmark == "robodojo":
+        from cap_harness.robodojo.registry import RoboDojoTaskRegistry
+
+        stated = RoboDojoTaskRegistry().resolve(suite, task_id).horizon
     else:
         stated = None
     return int(stated) if stated else DEFAULT_MAX_STEPS
@@ -299,13 +395,14 @@ def run_seeds(
     results_jsonl: Path | None = None,
     on_result: Any = None,
     runner: str = DEFAULT_RUNNER,
+    run_command: Sequence[str] | None = None,
 ) -> list[SeedResult]:
     """Run ``program_path`` on every seed, returning one record per seed.
 
     Results stream to ``results_jsonl`` as they land, so an interrupted sweep
     leaves the seeds it finished on disk rather than nothing at all.
     """
-    if benchmark not in {"libero-pro", "robosuite"}:
+    if benchmark not in {"libero-pro", "robosuite"} | FRESH_PROCESS_BENCHMARKS:
         raise ValueError(
             f"run-batch does not accept {benchmark}: only libero-pro and robosuite "
             "support worker reuse. Use a fresh `cap-harness run` process for each episode."
@@ -368,6 +465,19 @@ def run_seeds(
                 stream.write(json.dumps(payload, sort_keys=True) + "\n")
         if on_result is not None:
             on_result(result)
+
+    if benchmark in FRESH_PROCESS_BENCHMARKS:
+        # One simulator per machine: seeds run one after another whatever `workers` says.
+        if workers > 1:
+            print(
+                f"run-batch: {benchmark} runs one seed at a time in a fresh process; "
+                f"ignoring --workers {workers}",
+                flush=True,
+            )
+        command = tuple(run_command) if run_command is not None else DEFAULT_RUN_COMMAND
+        for job in jobs:
+            record(_run_seed_fresh_process(job, command))
+        return collected
 
     if workers == 1 and recycle_after == 0:
         # One worker that never retires is just this process doing the work --
@@ -453,6 +563,7 @@ def summarize(results: Sequence[SeedResult]) -> dict[str, Any]:
 
 __all__ = [
     "DEFAULT_RECYCLE_AFTER",
+    "FRESH_PROCESS_BENCHMARKS",
     "DEFAULT_RUNNER",
     "SeedResult",
     "parse_seed_arguments",

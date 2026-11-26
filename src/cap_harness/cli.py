@@ -204,7 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     batch.add_argument(
         "--benchmark",
-        choices=("libero-pro", "robosuite"),
+        choices=("libero-pro", "robodojo", "robosuite"),
         default="libero-pro",
     )
     batch.add_argument("--suite", required=True)
