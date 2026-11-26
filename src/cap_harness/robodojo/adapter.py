@@ -1,7 +1,7 @@
 """Typed, frame-explicit adapter for RoboDojo's dual ARX X5 tasks (Isaac Lab).
 
 Frame model: every public pose is in ``world``, RoboDojo's per-environment frame (env origin,
-z up, table top at z = 0.74 m). End-effector poses are RoboDojo's ``ee_link`` poses, the same
+z up, table top at z = 0.765 m). End-effector poses are RoboDojo's ``ee_link`` poses, the same
 values its ``*_ee_pose`` observations report and its IK consumes. Cameras use the OpenCV
 convention (+Z forward, +Y down).
 
@@ -470,6 +470,10 @@ class RoboDojoAdapter:
             )
         if self._run_observer is not None:
             self._run_observer.before_step(action)
+        previous_targets = (
+            {a: q.copy() for a, q in self._q_target.items()},
+            dict(self._gripper_target),
+        )
         for arm, command in action.arms.items():
             self._q_target[arm] = np.asarray(command.target, dtype=np.float64).copy()
             if command.gripper_position is not None:
@@ -492,6 +496,8 @@ class RoboDojoAdapter:
                 diagnostics={"native_action_count": int(env.take_action_cnt[0])},
             )
         except Exception as exc:
+            # The command never ran; keep the cached targets (and commanded_gripper) truthful.
+            self._q_target, self._gripper_target = previous_targets
             result = StepResult(
                 ok=False,
                 error=ApiError(
@@ -517,6 +523,11 @@ class RoboDojoAdapter:
                 "step_index": self._elapsed_steps,
             },
         )
+
+    def commanded_gripper(self, arm: str) -> float | None:
+        """Last commanded normalized jaw target for ``arm`` (None before reset)."""
+        value = self._gripper_target.get(self.resolve_arm(arm))
+        return None if value is None else float(value)
 
     def _hold_commands(self, arms: tuple[str, ...] | None = None) -> dict[str, ArmCommand]:
         return {
@@ -598,6 +609,7 @@ class RoboDojoAdapter:
 
         final: Observation | None = None
         steps = 0
+        start_tick = self._elapsed_steps
 
         def commands(waypoint: int) -> RobotAction:
             return RobotAction(
@@ -640,7 +652,7 @@ class RoboDojoAdapter:
                 return ExecutionResult(
                     ok=False, steps_executed=steps, final_observation=final, error=result.error
                 )
-            steps += 1
+            steps = self._elapsed_steps - start_tick
             final = result.observation
             if result.terminated or result.truncated:
                 return terminal(result, joint_errors(final))
@@ -654,7 +666,7 @@ class RoboDojoAdapter:
                 return ExecutionResult(
                     ok=False, steps_executed=steps, final_observation=final, error=result.error
                 )
-            steps += 1
+            steps = self._elapsed_steps - start_tick
             final = result.observation
             errors = joint_errors(final)
             if result.terminated or result.truncated:
@@ -744,6 +756,7 @@ class RoboDojoAdapter:
                         f"gripper position for {arm!r} must be finite and in [0, 1]",
                     ),
                 )
+        start_tick = self._elapsed_steps
         result = self.step(
             RobotAction(
                 {
@@ -760,7 +773,7 @@ class RoboDojoAdapter:
         terminal = result.terminated or result.truncated
         return ExecutionResult(
             ok=result.ok and not terminal,
-            steps_executed=1 if result.ok else 0,
+            steps_executed=self._elapsed_steps - start_tick,
             final_observation=result.observation,
             terminated=result.terminated,
             truncated=result.truncated,
@@ -787,6 +800,7 @@ class RoboDojoAdapter:
         result: StepResult | None = None
         final: Observation | None = None
         steps = 0
+        start_tick = self._elapsed_steps
         previous = self._measured_gripper(arm)
         for _ in range(GRIPPER_MAX_STEPS):
             result = self.step(
@@ -803,7 +817,7 @@ class RoboDojoAdapter:
             )
             if not result.ok or result.observation is None:
                 break
-            steps += 1
+            steps = self._elapsed_steps - start_tick
             final = result.observation
             if result.terminated or result.truncated:
                 break
@@ -841,6 +855,7 @@ class RoboDojoAdapter:
         distance = max(float(np.max(np.abs(self._home[a] - start[a]))) for a in self.ARMS)
         count = max(1, int(np.ceil(distance / HOME_MAX_STEP_RAD)))
         steps = 0
+        start_tick = self._elapsed_steps
         final: Observation | None = None
         for index in range(1, count + 1):
             alpha = index / count
@@ -851,7 +866,7 @@ class RoboDojoAdapter:
                 return ExecutionResult(
                     ok=False, steps_executed=steps, final_observation=final, error=result.error
                 )
-            steps += 1
+            steps = self._elapsed_steps - start_tick
             final = result.observation
             if result.terminated or result.truncated:
                 if result.terminated and self._success_latched:
@@ -879,7 +894,7 @@ class RoboDojoAdapter:
                 return ExecutionResult(
                     ok=False, steps_executed=steps, final_observation=final, error=result.error
                 )
-            steps += 1
+            steps = self._elapsed_steps - start_tick
             final = result.observation
             if result.terminated or result.truncated:
                 if result.terminated and self._success_latched:

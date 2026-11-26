@@ -80,3 +80,26 @@ def test_resample_keeps_last_waypoint() -> None:
     np.testing.assert_array_equal(out[0], path[9])
     single = resample(path[:1], 0.004, 0.04)
     np.testing.assert_array_equal(single, path[:1])
+
+
+def test_clamp_start_pulls_small_overshoot_inside_limits():
+    from cap_harness.robodojo.planning import (
+        START_CLAMP_RAD, START_INSET_RAD, X5_JOINT_LIMITS, clamp_start,
+    )
+
+    low1 = X5_JOINT_LIMITS[0][0]
+    high4 = X5_JOINT_LIMITS[3][1]
+    q = np.zeros(6)
+    q[3] = high4 + 0.0023           # measured after seating a tube
+    q[0] = low1 - 0.01
+    clamped = clamp_start(q)
+    assert clamped[3] == pytest.approx(high4 - START_INSET_RAD)
+    assert clamped[0] == pytest.approx(low1 + START_INSET_RAD)
+    assert q[3] == high4 + 0.0023   # input untouched
+    assert clamp_start(np.full(6, 0.3))[3] == 0.3      # well inside: unchanged
+    on_limit = np.zeros(6); on_limit[3] = high4         # cuRobo rejects exactly-on-limit starts
+    assert clamp_start(on_limit)[3] < high4
+
+    far = np.zeros(6)
+    far[3] = high4 + START_CLAMP_RAD + 0.1
+    assert clamp_start(far)[3] == far[3]

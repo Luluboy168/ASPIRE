@@ -51,6 +51,30 @@ descent from reset asked joint3 for -0.28 rad while the arm stalls at -0.04 agai
 at full effort. The simulator stops agree with these ranges (joint3 >= -0.04, joint5 +-1.56)."""
 
 
+START_CLAMP_RAD = 0.05
+START_INSET_RAD = 0.01
+
+
+def clamp_start(joints: np.ndarray) -> np.ndarray:
+    """Measured joints moved just inside :data:`X5_JOINT_LIMITS` when at or slightly past a limit.
+
+    The simulated joints are not limited (the USD says +/-10 rad), so contact can push a joint a
+    few mrad past the real X5 limit (measured: joint4 = 1.5523 > 1.55 after seating a tube).
+    cuRobo rejects a start state that is past *or exactly on* a limit (measured: 1.55 fails,
+    1.545 plans), so every later plan for that arm would fail. Joints within
+    :data:`START_CLAMP_RAD` outside or :data:`START_INSET_RAD` inside a limit are set to
+    ``limit -/+ START_INSET_RAD``; larger overshoots are left alone so a genuinely invalid state
+    still fails loudly.
+    """
+    q = np.asarray(joints, dtype=np.float64).copy()
+    for index, (low, high) in enumerate(X5_JOINT_LIMITS):
+        if low - START_CLAMP_RAD <= q[index] < low + START_INSET_RAD:
+            q[index] = low + START_INSET_RAD
+        elif high - START_INSET_RAD < q[index] <= high + START_CLAMP_RAD:
+            q[index] = high - START_INSET_RAD
+    return q
+
+
 def limited_planner_config(source_yml: str | Path, output_dir: str | Path) -> Path:
     """Copy RoboDojo's X5 cuRobo yml and URDF with :data:`X5_JOINT_LIMITS` written in.
 
@@ -172,6 +196,17 @@ class RoboDojoCuroboPlanner:
             )
         return None
 
+    def _default_gripper(self, robot_state: RobotState, arm: str) -> float:
+        """The last *commanded* jaw target, falling back to the measured one.
+
+        A jaw stalled on a held object measures partly open; re-commanding that measured value
+        removes the grip force (measured: a closed grasp reading 0.44 dropped to 0 N during the
+        next motion and the tube stayed on the table).
+        """
+        commanded = getattr(self._adapter, "commanded_gripper", None)
+        value = commanded(arm) if callable(commanded) else None
+        return float(robot_state.gripper_positions[arm] if value is None else value)
+
     def _trajectory(
         self,
         robot_state: RobotState,
@@ -181,7 +216,9 @@ class RoboDojoCuroboPlanner:
         mode: str,
     ) -> Trajectory:
         gripper = (
-            robot_state.gripper_positions[arm] if gripper_position is None else gripper_position
+            self._default_gripper(robot_state, arm)
+            if gripper_position is None
+            else gripper_position
         )
         waypoints = np.asarray(waypoints, dtype=np.float64)
         return Trajectory(
@@ -234,7 +271,7 @@ class RoboDojoCuroboPlanner:
         self, robot_state: RobotState, target: Pose, arm: str
     ) -> tuple[np.ndarray | None, str]:
         robot, planner = self._native(arm)
-        start = np.asarray(robot_state.joint_positions[arm], dtype=np.float64)
+        start = clamp_start(robot_state.joint_positions[arm])
         try:
             result = planner.plan_path(
                 start, _pose_list(target), real_robot_pose=list(robot.entity_origin_pose)
@@ -264,7 +301,7 @@ class RoboDojoCuroboPlanner:
         if error is not None:
             return IKResult(ok=False, arm=arm, error=error, embodiment=robot_state.embodiment)
         robot, planner = self._native(arm)
-        seed = np.asarray(robot_state.joint_positions[arm], dtype=np.float64)
+        seed = clamp_start(robot_state.joint_positions[arm])
         try:
             result = planner.solve_ik_to_joint(
                 seed, _pose_list(target_pose), real_robot_pose=list(robot.entity_origin_pose)
@@ -317,7 +354,7 @@ class RoboDojoCuroboPlanner:
         error = self._validate(robot_state, goal, arm)
         if error is not None:
             return PlanResult(ok=False, error=error)
-        start = np.asarray(robot_state.joint_positions[arm], dtype=np.float64)
+        start = clamp_start(robot_state.joint_positions[arm])
         waypoints, failure = self._cspace_path(
             arm, start, self.nearest_equivalent(arm, start, goal)
         )
@@ -419,7 +456,10 @@ class RoboDojoCuroboPlanner:
             arm: np.vstack([path, np.repeat(path[-1:], count - len(path), axis=0)])
             for arm, path in paths.items()
         }
-        grippers = gripper_positions or robot_state.gripper_positions
+        if gripper_positions is not None:
+            grippers = dict(gripper_positions)
+        else:
+            grippers = {arm: self._default_gripper(robot_state, arm) for arm in positions}
         trajectory = SynchronizedTrajectory(
             joint_positions=positions,
             dt_s=self._adapter.control_period_s,
