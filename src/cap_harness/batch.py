@@ -282,7 +282,9 @@ def _seed_run_dirs(job: dict[str, Any]) -> list[Path]:
     return sorted(path for path in root.glob(pattern) if path.is_dir())
 
 
-def _run_seed_fresh_process(job: dict[str, Any], command: Sequence[str]) -> dict[str, Any]:
+def _run_seed_fresh_process(
+    job: dict[str, Any], command: Sequence[str], env: dict[str, str] | None = None
+) -> dict[str, Any]:
     """Run one seed as its own ``cap-harness run`` process. Never raises.
 
     The run directory is found on disk (the newest one for this seed that did not exist before
@@ -320,7 +322,7 @@ def _run_seed_fresh_process(job: dict[str, Any], command: Sequence[str]) -> dict
     pid = 0
     try:
         with log_path.open("w", encoding="utf-8") as log:
-            process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
             pid = process.pid
             returncode = process.wait()
         new_runs = [path for path in _seed_run_dirs(job) if path not in before]
@@ -423,8 +425,8 @@ def _run_robodojo_persistent(
                     stderr=subprocess.STDOUT,
                     env=worker_env,
                 )
-                running.append((process, stream, queue, results_file))
-            for process, stream, queue, results_file in running:
+                running.append((process, stream, queue, results_file, worker_env))
+            for process, stream, queue, results_file, worker_env in running:
                 returncode = process.wait()
                 stream.close()
                 done: dict[int, dict[str, Any]] = {}
@@ -440,7 +442,8 @@ def _run_robodojo_persistent(
                             f"{job['seed']}; re-running it in a fresh process",
                             flush=True,
                         )
-                        payload = _run_seed_fresh_process(job, fresh_command)
+                        # Same GPU as the lost worker.
+                        payload = _run_seed_fresh_process(job, fresh_command, worker_env)
                     record(payload)
 
 

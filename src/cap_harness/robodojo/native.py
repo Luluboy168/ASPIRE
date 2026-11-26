@@ -27,6 +27,7 @@ _SIMULATION_APP: Any | None = None
 #: Set to "1" by a run-batch worker that serves several seeds of one seed folder in one process.
 PERSISTENT_ENV_VAR = "CAP_HARNESS_ROBODOJO_PERSISTENT"
 _PERSISTENT_ENVIRONMENTS: dict[tuple[str, int], Any] = {}
+MULTI_GPU_OFF = "--/renderer/multiGpu/enabled=false"
 DEPTH_ANNOTATOR = {"type": "distance_to_image_plane", "device": "cpu"}
 STUB_POLICY_NAME = "aspire"
 
@@ -79,6 +80,9 @@ def launch_app(*, gpu_id: int | None = None) -> Any:
     from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
     add_zero_delay_kit_args(args)
+    # One simulator renders on one GPU. With several GPUs present, Kit's multi-GPU renderer
+    # crashed in librtx.scenedb at the first rendered frame (Isaac Sim 5.1, driver 610).
+    args.kit_args = ((getattr(args, "kit_args", None) or "") + " " + MULTI_GPU_OFF).strip()
     saved_argv = list(sys.argv)
     sys.argv = saved_argv[:1]  # Kit parses sys.argv and rejects unknown flags.
     try:
