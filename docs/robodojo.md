@@ -1,6 +1,6 @@
 # RoboDojo
 
-Dual ARX X5 tabletop from [RoboDojo](https://github.com/robodojo-benchmark/RoboDojo) on NVIDIA Isaac Sim 5.1 / Isaac Lab,
+Dual ARX X5 tabletop from [RoboDojo](https://github.com/robodojo-benchmark/RoboDojo) on NVIDIA Isaac Sim 5.1 (or 6.2, see below) / Isaac Lab,
 currently the `insert_tubes` task. The public API is the one documented in the
 [API reference](api-reference.md); the extensions under `robodojo.*` return task and controller
 metadata.
@@ -32,7 +32,32 @@ through the long-lived worker; `--workers 1` starts a fresh `cap-harness run` pe
 On a node with several GPUs, set `CAP_HARNESS_ROBODOJO_GPUS` to the cards to use (for example
 `0,1`): `run-batch` then runs one long-lived worker per listed GPU, each seeing only its own card,
 and `--workers` is capped at the number listed. SAM3 can share GPU 0 with one simulator (about
-18.6 GB together); never put two simulators on one 24 GB card.
+18.6 GB together on Isaac Sim 5.1). On Isaac Sim 6.2 a simulator takes about 7.5 GB on the GPU and
+10-14 GB of host memory; listing a GPU twice (`0,0`) ran two workers plus SAM3 on one RTX 3090 at
+an 18.5 GB peak with the motion smoke program, but real programs plan far more, so check memory
+before relying on it.
+
+### Isaac Sim 6.2 (NVIDIA drivers 590 and newer)
+
+Isaac Sim 5.1 is validated on the 580 driver branch; on newer drivers its RTX renderer crashes in
+`librtx.scenedb` at the first rendered frame, whatever the GPU selection. On such hosts RoboDojo
+runs on Isaac Sim 6.2 with RoboDojo's own Isaac Lab 2.3 fork, in a separate environment:
+
+- conda env with Python 3.12, `isaacsim[all,extscache]==6.2.0.0`, torch 2.11 (cu130) and
+  `numpy==2.3.1` (Isaac Sim 6.2's pin; Isaac Lab 2.3's requirements pull numpy 1.26, which breaks
+  SciPy and OpenCV, so reinstall 2.3.1 after it);
+- RoboDojo on branch `isaacsim6` (a worktree of the pinned checkout): small compatibility changes
+  that keep Isaac Sim 5.1 working, and the IsaacLab submodule at branch `robodojo-isaacsim6`
+  (the fork plus one guard for the removed PhysX deformable-body schema);
+- Isaac Lab 2.3 installed editable in compat mode (`pip install -e <source>/<pkg> --no-deps
+  --config-settings editable_mode=compat`); uv's import-hook editable installs leave Isaac Lab
+  packages empty under Kit;
+- cuRobo built with the `cu13` extra.
+
+`cap_harness.robodojo.native.launch_app` handles both versions: on Isaac Sim 6 it enables the core
+extensions RoboDojo imports from `extsDeprecated` and aliases `omni.physics.tensors.impl.api`.
+On the same seed, reset camera intrinsics and poses, end-effector poses, joints and IK match the
+Isaac Sim 5.1 host to four decimals.
 
 ## Semantics
 
