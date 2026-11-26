@@ -27,6 +27,14 @@ _SIMULATION_APP: Any | None = None
 #: Set to "1" by a run-batch worker that serves several seeds of one seed folder in one process.
 PERSISTENT_ENV_VAR = "CAP_HARNESS_ROBODOJO_PERSISTENT"
 _PERSISTENT_ENVIRONMENTS: dict[tuple[str, int], Any] = {}
+CORE_EXTENSIONS = (
+    "isaacsim.core.utils",
+    "isaacsim.core.prims",
+    "isaacsim.core.api",
+    "isaacsim.sensors.camera",
+    "isaacsim.replicator.behavior",
+)
+KIT_EXPERIENCE = "isaaclab.python.kit"
 MULTI_GPU_OFF = "--/renderer/multiGpu/enabled=false"
 DEPTH_ANNOTATOR = {"type": "distance_to_image_plane", "device": "cpu"}
 STUB_POLICY_NAME = "aspire"
@@ -72,10 +80,20 @@ def launch_app(*, gpu_id: int | None = None) -> Any:
 
     parser = argparse.ArgumentParser(add_help=False)
     AppLauncher.add_app_launcher_args(parser)
-    argv = ["--headless", "--enable_cameras"]
+    # Isaac Lab 2.3 takes --headless/--enable_cameras on the command line; Isaac Lab 3 is headless
+    # unless a visualizer is requested and reads enable_cameras from the launcher arguments.
+    import isaaclab.app as isaaclab_app
+
+    isaaclab3 = hasattr(isaaclab_app, "launch_simulation")
+    argv = [] if isaaclab3 else ["--headless", "--enable_cameras"]
     if gpu_id is not None:
         argv += ["--device", f"cuda:{gpu_id}"]
     args = parser.parse_args(argv)
+    args.headless = True
+    args.enable_cameras = True
+    if not getattr(args, "experience", ""):
+        # RoboDojo's Isaac Lab fork renders headless cameras with the full python experience.
+        args.experience = KIT_EXPERIENCE
 
     from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
@@ -89,7 +107,78 @@ def launch_app(*, gpu_id: int | None = None) -> Any:
         _SIMULATION_APP = AppLauncher(args).app
     finally:
         sys.argv = saved_argv
+    _enable_core_extensions()
+    _alias_moved_modules()
     return _SIMULATION_APP
+
+
+def _deprecated_extension_folder() -> str | None:
+    """Isaac Sim 6's ``extsDeprecated`` folder, which the Isaac Lab experiences do not search."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("isaacsim")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for location in spec.submodule_search_locations:
+        folder = Path(location) / "extsDeprecated"
+        if folder.is_dir():
+            return str(folder)
+    return None
+
+
+def _removed_in_isaacsim6(name: str):
+    def init(self, *args, **kwargs):
+        raise NotImplementedError(f"{name} was removed in Isaac Sim 6")
+
+    return init
+
+
+def _alias_moved_modules() -> None:
+    """Map module paths Isaac Sim 6 moved back to the names Isaac Lab 2.3 imports.
+
+    Isaac Sim 6 exposes ``omni.physics.tensors.impl.api`` as ``omni.physics.tensors.api``. On Isaac
+    Sim 5 the old path exists and nothing is aliased.
+    """
+    import importlib
+    import types
+
+    try:
+        importlib.import_module("omni.physics.tensors.impl.api")
+        return
+    except ModuleNotFoundError:
+        pass
+    api = importlib.import_module("omni.physics.tensors.api")
+    legacy_api = types.ModuleType("omni.physics.tensors.impl.api")
+    legacy_api.__dict__.update({k: v for k, v in vars(api).items() if not k.startswith("__")})
+    # Isaac Sim 6 removed the PhysX soft-body (deformable) tensor views; Isaac Lab 2.3 names them in
+    # type annotations only on its deformable-object classes, which RoboDojo's ARX tasks do not use.
+    for name in ("SoftBodyView", "SoftBodyMaterialView"):
+        if not hasattr(legacy_api, name):
+            legacy_api.__dict__[name] = type(name, (), {"__init__": _removed_in_isaacsim6(name)})
+    impl = types.ModuleType("omni.physics.tensors.impl")
+    impl.api = legacy_api
+    sys.modules["omni.physics.tensors.impl"] = impl
+    sys.modules["omni.physics.tensors.impl.api"] = legacy_api
+
+
+def _enable_core_extensions() -> None:
+    """Enable the Isaac Sim core extensions RoboDojo imports.
+
+    Isaac Sim 6 moved ``isaacsim.core.api/prims/utils`` and ``isaacsim.sensors.camera`` to
+    ``extsDeprecated``; they still load but are no longer enabled by the experience. On Isaac Sim 5
+    they are already enabled and this is a no-op.
+    """
+    import omni.kit.app
+
+    manager = omni.kit.app.get_app().get_extension_manager()
+    deprecated = _deprecated_extension_folder()
+    if deprecated is not None:
+        import omni.ext
+
+        manager.add_path(deprecated, omni.ext.ExtensionPathType.COLLECTION)
+    for name in CORE_EXTENSIONS:
+        if not manager.is_extension_enabled(name):
+            manager.set_extension_enabled_immediate(name, True)
 
 
 def _enable_depth(camera_cfg: Any) -> None:
