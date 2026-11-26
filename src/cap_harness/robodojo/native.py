@@ -24,6 +24,9 @@ from typing import Any
 from cap_harness.robodojo.registry import robodojo_root
 
 _SIMULATION_APP: Any | None = None
+#: Set to "1" by a run-batch worker that serves several seeds of one seed folder in one process.
+PERSISTENT_ENV_VAR = "CAP_HARNESS_ROBODOJO_PERSISTENT"
+_PERSISTENT_ENVIRONMENTS: dict[tuple[str, int], Any] = {}
 DEPTH_ANNOTATOR = {"type": "distance_to_image_plane", "device": "cpu"}
 STUB_POLICY_NAME = "aspire"
 
@@ -185,14 +188,40 @@ def build_env_config(task_name: str, eval_seed: int, *, device_id: int = 0) -> t
     return env_cfg, int(eval_num)
 
 
+def persistent() -> bool:
+    """Whether this process keeps Isaac and the environment alive between episodes.
+
+    RoboDojo's own evaluation (``src/eval_client/main.py``) builds one environment per task and
+    seed folder and calls ``env.reset`` for each layout in turn; a persistent worker does the
+    same instead of paying Isaac start-up and scene loading for every seed.
+    """
+    return os.environ.get(PERSISTENT_ENV_VAR) == "1"
+
+
 def create_environment(task_name: str, eval_seed: int, *, gpu_id: int | None = None) -> Any:
-    """Construct RoboDojo's ``EvalEnv`` for one task and evaluation-seed folder."""
+    """Construct RoboDojo's ``EvalEnv`` for one task and evaluation-seed folder.
+
+    In a persistent worker the environment is built once and returned again for later seeds of
+    the same task and folder; a different task or folder in the same process is refused.
+    """
+    key = (task_name, int(eval_seed))
+    if persistent():
+        if key in _PERSISTENT_ENVIRONMENTS:
+            return _PERSISTENT_ENVIRONMENTS[key]
+        if _PERSISTENT_ENVIRONMENTS:
+            raise RuntimeError(
+                f"persistent RoboDojo worker already holds {next(iter(_PERSISTENT_ENVIRONMENTS))}; "
+                f"{key} needs its own worker"
+            )
     app = launch_app(gpu_id=gpu_id)
     env_cfg, _ = build_env_config(task_name, eval_seed, device_id=gpu_id or 0)
     import src.eval_client.eval_env as eval_env_module
 
     eval_env_module.WsModelClient = _InertModelClient
-    return eval_env_module.create_eval_env(env_cfg, app, resume_state=None)
+    env = eval_env_module.create_eval_env(env_cfg, app, resume_state=None)
+    if persistent():
+        _PERSISTENT_ENVIRONMENTS[key] = env
+    return env
 
 
 def close_app() -> None:
@@ -205,4 +234,11 @@ def close_app() -> None:
             pass
 
 
-__all__ = ["build_env_config", "close_app", "create_environment", "launch_app"]
+__all__ = [
+    "PERSISTENT_ENV_VAR",
+    "build_env_config",
+    "close_app",
+    "create_environment",
+    "launch_app",
+    "persistent",
+]

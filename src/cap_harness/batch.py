@@ -23,9 +23,14 @@ independent of what its worker ran before it:
 
 Only LIBERO-Pro and Robosuite support worker reuse. BEHAVIOR tears down its
 Isaac runtime on close and must keep using one fresh process per episode.
-RoboDojo (also Isaac) is accepted, but each of its seeds runs as its own
-``cap-harness run`` child process, one at a time: Isaac can start only once per
-interpreter, may end the process while closing, and one GPU holds one simulator.
+RoboDojo (also Isaac) is accepted differently. Isaac can start only once per
+interpreter, so a RoboDojo worker keeps one Isaac app and one environment for
+the whole run and resets it to each seed's layout -- what RoboDojo's own
+evaluation loop does -- instead of rebuilding per seed. Seeds are grouped by
+seed folder (``seed // 100``), because one environment serves one folder. At
+most ``ROBODOJO_MAX_WORKERS`` workers run at once (one on a 24 GB GPU). A seed
+whose worker died is re-run in a fresh ``cap-harness run`` process.
+Set ``CAP_HARNESS_ROBODOJO_BATCH=fresh`` to run every seed in a fresh process.
 """
 
 from __future__ import annotations
@@ -243,8 +248,14 @@ def _run_seed(job: dict[str, Any]) -> dict[str, Any]:
     ).to_dict()
 
 
-#: Benchmarks whose seeds must each run in a brand-new process, sequentially.
+#: Benchmarks that cannot reuse a worker the LIBERO way (Isaac starts once per process).
 FRESH_PROCESS_BENCHMARKS = frozenset({"robodojo"})
+
+#: Simultaneous RoboDojo workers. Measured on a 24 GB RTX 4090 with SAM3 resident: two Isaac
+#: workers running real insert_tubes programs ran cuRobo out of CUDA memory (every IK failed),
+#: so one worker at a time. Raise only on a larger GPU, after checking the outcomes.
+ROBODOJO_MAX_WORKERS = 1
+ROBODOJO_BATCH_MODE_VAR = "CAP_HARNESS_ROBODOJO_BATCH"
 
 #: How a fresh-process seed is launched; a test substitutes a fake.
 DEFAULT_RUN_COMMAND: tuple[str, ...] = (
@@ -331,6 +342,92 @@ def _run_seed_fresh_process(job: dict[str, Any], command: Sequence[str]) -> dict
     ).to_dict()
 
 
+def robodojo_worker_main(argv: Sequence[str] | None = None) -> int:
+    """Child entry point: run a list of RoboDojo jobs in this one process, in order.
+
+    Results are appended to the results file one line per seed as they finish, so the parent
+    knows exactly which seeds completed if Isaac dies part-way. The process ends with
+    ``os._exit``: tearing Isaac down is slow and can hang, and every result is already on disk.
+    """
+    jobs_path, results_path = (list(argv) if argv is not None else sys.argv[1:])[:2]
+    from cap_harness.robodojo.native import PERSISTENT_ENV_VAR
+
+    os.environ[PERSISTENT_ENV_VAR] = "1"
+    _die_with_parent()
+    jobs = json.loads(Path(jobs_path).read_text(encoding="utf-8"))
+    with Path(results_path).open("a", encoding="utf-8") as out:
+        for job in jobs:
+            payload = _run_seed(job)
+            out.write(json.dumps(payload, sort_keys=True) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+#: How a persistent RoboDojo worker is launched; a test substitutes its own interpreter flags.
+ROBODOJO_WORKER_COMMAND: tuple[str, ...] = (
+    sys.executable,
+    "-c",
+    "import sys; from cap_harness.batch import robodojo_worker_main; "
+    "robodojo_worker_main(sys.argv[1:])",
+)
+
+
+def _run_robodojo_persistent(
+    jobs: list[dict[str, Any]],
+    workers: int,
+    log_dir: Path,
+    fresh_command: Sequence[str],
+    worker_command: Sequence[str],
+    record: Any,
+) -> None:
+    """Run jobs in up to ``workers`` long-lived processes per seed folder; re-run losses fresh."""
+    import tempfile
+
+    bands: dict[int, list[dict[str, Any]]] = {}
+    for job in jobs:
+        bands.setdefault(int(job["seed"]) // 100, []).append(job)
+    for band in sorted(bands):
+        band_jobs = bands[band]
+        count = min(workers, len(band_jobs))
+        queues = [band_jobs[index::count] for index in range(count)]
+        with tempfile.TemporaryDirectory(prefix="robodojo-batch-") as scratch:
+            running = []
+            for index, queue in enumerate(queues):
+                jobs_file = Path(scratch) / f"jobs_{index}.json"
+                results_file = Path(scratch) / f"results_{index}.jsonl"
+                jobs_file.write_text(json.dumps(queue), encoding="utf-8")
+                results_file.write_text("", encoding="utf-8")
+                worker_log = log_dir / f"worker_folder{band}_{index}.log"
+                stream = worker_log.open("w", encoding="utf-8")
+                process = subprocess.Popen(
+                    [*worker_command, str(jobs_file), str(results_file)],
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                )
+                running.append((process, stream, queue, results_file))
+            for process, stream, queue, results_file in running:
+                returncode = process.wait()
+                stream.close()
+                done: dict[int, dict[str, Any]] = {}
+                for line in results_file.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        payload = json.loads(line)
+                        done[int(payload["seed"])] = payload
+                for job in queue:
+                    payload = done.get(int(job["seed"]))
+                    if payload is None:
+                        print(
+                            f"run-batch: robodojo worker exited ({returncode}) before seed "
+                            f"{job['seed']}; re-running it in a fresh process",
+                            flush=True,
+                        )
+                        payload = _run_seed_fresh_process(job, fresh_command)
+                    record(payload)
+
+
 @contextlib.contextmanager
 def _captured_output(stream: Any) -> Iterator[None]:
     """Point fds 1 and 2 at a log file, so the simulator's C-level output lands there too.
@@ -396,6 +493,7 @@ def run_seeds(
     on_result: Any = None,
     runner: str = DEFAULT_RUNNER,
     run_command: Sequence[str] | None = None,
+    worker_command: Sequence[str] | None = None,
 ) -> list[SeedResult]:
     """Run ``program_path`` on every seed, returning one record per seed.
 
@@ -467,16 +565,26 @@ def run_seeds(
             on_result(result)
 
     if benchmark in FRESH_PROCESS_BENCHMARKS:
-        # One simulator per machine: seeds run one after another whatever `workers` says.
-        if workers > 1:
+        command = tuple(run_command) if run_command is not None else DEFAULT_RUN_COMMAND
+        if os.environ.get(ROBODOJO_BATCH_MODE_VAR) == "fresh":
+            for job in jobs:
+                record(_run_seed_fresh_process(job, command))
+            return collected
+        if workers > ROBODOJO_MAX_WORKERS:
             print(
-                f"run-batch: {benchmark} runs one seed at a time in a fresh process; "
-                f"ignoring --workers {workers}",
+                f"run-batch: {benchmark} runs at most {ROBODOJO_MAX_WORKERS} simulators at once; "
+                f"using {ROBODOJO_MAX_WORKERS} instead of --workers {workers}",
                 flush=True,
             )
-        command = tuple(run_command) if run_command is not None else DEFAULT_RUN_COMMAND
-        for job in jobs:
-            record(_run_seed_fresh_process(job, command))
+        _run_robodojo_persistent(
+            jobs,
+            min(workers, ROBODOJO_MAX_WORKERS),
+            logs,
+            command,
+            tuple(worker_command) if worker_command is not None else ROBODOJO_WORKER_COMMAND,
+            record,
+        )
+        collected.sort(key=lambda result: result.seed)
         return collected
 
     if workers == 1 and recycle_after == 0:
@@ -564,6 +672,8 @@ def summarize(results: Sequence[SeedResult]) -> dict[str, Any]:
 __all__ = [
     "DEFAULT_RECYCLE_AFTER",
     "FRESH_PROCESS_BENCHMARKS",
+    "ROBODOJO_MAX_WORKERS",
+    "robodojo_worker_main",
     "DEFAULT_RUNNER",
     "SeedResult",
     "parse_seed_arguments",

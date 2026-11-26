@@ -505,7 +505,7 @@ def main() -> int:
         args.init_mode = "seeded" if args.benchmark == "libero-pro" else "saved"
     if args.workers < 1:
         raise SystemExit("--workers must be at least 1")
-    if args.workers > 1 and args.benchmark not in {"libero-pro", "robosuite"}:
+    if args.workers > 1 and args.benchmark not in {"libero-pro", "robosuite", "robodojo"}:
         raise SystemExit("worker reuse only supports libero-pro and robosuite; use --workers 1")
     if args.init_mode != "saved" and args.benchmark != "libero-pro":
         raise SystemExit(

@@ -139,7 +139,17 @@ class RoboDojoCuroboPlanner:
         robot = self._adapter.native_robot(arm)
         planner = self._planners.get(robot.robot_name)
         if planner is None:
-            planner = self._build_limited_planner(robot)
+            # A reused environment (persistent run-batch worker) already carries the limited
+            # planner from an earlier episode; building another would repeat cuRobo's warm-up.
+            manager = self._adapter.native_env.robot_manager
+            installed = getattr(manager, "_cap_harness_limited_planners", None)
+            if installed is None:
+                installed = {}
+                manager._cap_harness_limited_planners = installed
+            planner = installed.get(robot.robot_name)
+            if planner is None:
+                planner = self._build_limited_planner(robot)
+                installed[robot.robot_name] = planner
             self._planners[robot.robot_name] = planner
         return robot, planner
 

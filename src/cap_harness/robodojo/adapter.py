@@ -333,6 +333,12 @@ class RoboDojoAdapter:
         self._planner = None
         if env is None:
             return
+        if self._env_factory is None:
+            from cap_harness.robodojo.native import persistent
+
+            if persistent():
+                # The worker's next seed resets this same environment (see native.persistent).
+                return
         try:
             env.close()
         finally:

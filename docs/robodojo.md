@@ -19,10 +19,15 @@ source ~/projects/aspire-robodojo/env.sh    # activates conda env RoboDojo, sets
 service on this host. Contact-GraspNet (8115) is not running, and motion planning is cuRobo
 in-process, so the PyRoKi and cuRobo services are not used.
 
-Isaac Sim cannot start twice in one process and a single GPU holds one simulator: **run one
-episode at a time.** `cap-harness run-batch --benchmark robodojo` runs each seed in a fresh
-`cap-harness run` process, one after another, and ignores `--workers`.
-`run_validation.py` must be given `--workers 1`.
+**Run one simulator at a time.** On a 24 GB GPU with SAM3 resident, two Isaac processes running
+real programs ran cuRobo out of CUDA memory. `cap-harness run-batch --benchmark robodojo` starts
+one long-lived worker per seed folder (`seed // 100`) that launches Isaac once and resets the
+environment to each seed's layout, as RoboDojo's own evaluation loop does; `--workers` above 1 is
+reduced to 1. This saves Isaac start-up, scene loading and cuRobo warm-up (about 40-60 s per seed
+after the first) with outcomes inside the run-to-run spread of fresh processes. A seed whose worker
+died is re-run in a fresh process; `CAP_HARNESS_ROBODOJO_BATCH=fresh` runs every seed that way.
+For `run_validation.py`, `--workers 2` (or more) routes the sweep through `run-batch` and so
+through the long-lived worker; `--workers 1` starts a fresh `cap-harness run` per seed.
 
 ## Semantics
 
