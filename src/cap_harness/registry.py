@@ -71,12 +71,18 @@ BEHAVIOR_PUBLIC_TOOL_NAMES = frozenset(
 )
 """Nonprivileged BEHAVIOR-1K (R1 Pro) metadata, base, torso and standoff-geometry extensions."""
 
+ROBODOJO_PUBLIC_TOOL_NAMES = frozenset(
+    {"robodojo.get_task_metadata", "robodojo.get_controller_metadata"}
+)
+"""Nonprivileged RoboDojo (dual ARX X5) metadata extensions."""
+
 YAM_REAL_PUBLIC_TOOL_NAMES = frozenset(
     {"yam_real.get_task_metadata", "yam_real.get_controller_metadata"}
 )
 
 _APPROVED_EMBODIMENT_PREFIXES = (
     "behavior.",
+    "robodojo.",
     "yam_real.",
     "libero.",
     "robosuite.",
@@ -367,6 +373,7 @@ __all__ = [
     "BEHAVIOR_PUBLIC_TOOL_NAMES",
     "DEFAULT_LIBERO_PUBLIC_ALLOWLIST",
     "LIBERO_PUBLIC_TOOL_NAMES",
+    "ROBODOJO_PUBLIC_TOOL_NAMES",
     "ROBOSUITE_PUBLIC_TOOL_NAMES",
     "SHARED_PUBLIC_TOOL_NAMES",
     "YAM_REAL_PUBLIC_TOOL_NAMES",
