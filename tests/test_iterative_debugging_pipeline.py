@@ -1120,14 +1120,16 @@ def test_subagent_must_grade_the_skills_it_used():
     assert "not your program" in subagent
 
 
-def test_coordinator_curates_and_never_promotes_unverified_skills():
+def test_coordinator_promotes_verbatim_in_shadow_mode():
     coordinator = prose(ROOT / ".claude/skills/iterative-debugging/main-agent-prompt.md")
 
-    assert "Only verified skills enter the library" in coordinator
+    # Shadow mode: every proposal enters the library verbatim; the verdict is recorded only.
+    assert "Every proposal enters the library verbatim" in coordinator
+    assert "does not gate promotion" in coordinator
+    assert "Verbatim means copy, never author" in coordinator
+    assert "The version budget is a hard cap" in coordinator
     assert "curriculum.md" in coordinator
     assert "verifier-prompt.md" in coordinator
-    # Verification gates promotion, not the task's own benchmark result.
-    assert "gates promotion into the library, not the task's own Stage 2" in coordinator
     # A rerun must never clobber the original evidence.
     assert "rerun_02" in coordinator
     assert "never overwrites the first attempt" in coordinator

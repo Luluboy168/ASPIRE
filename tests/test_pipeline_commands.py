@@ -35,6 +35,7 @@ PLACEHOLDERS = {
     "$VERIFY_DIR": "/tmp/verify",
     "$trial": "51",
     "$W": "4",
+    "$MAX_STEPS": "500",
     "<N>": "51",
     "$(seq 1 50)": " ".join(str(seed) for seed in range(1, 51)),
 }
@@ -179,7 +180,8 @@ def test_debugging_is_organised_by_failure_mode() -> None:
     subagent = prose(SKILL_ROOT / "subagent-prompt.md")
 
     assert "failure mode, not by seed" in subagent
-    assert "Budget: 3 versions per mode" in subagent
+    assert "Budget: 4 versions per mode, 12 in total" in subagent
+    assert "The budget is a hard cap" in subagent
     # The per-seed attempt budget is what pushed toward seed-specific fixes.
     assert "3 fix attempts per seed" not in subagent
 

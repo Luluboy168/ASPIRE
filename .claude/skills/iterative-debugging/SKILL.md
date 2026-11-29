@@ -50,7 +50,8 @@ held-out partition are distinct scenes; Robosuite uses `saved`).
    ([skills/task-exploration.md](skills/task-exploration.md)), generate initial code, debug
    the assigned development seeds without reading external baseline outputs, and grade the
    skills they used in `skill_report.json`. Debugging is organized by failure mode rather than
-   by seed, and every version is scored on all assigned development seeds. The selected program
+   by seed, and every version is scored on all assigned development seeds, within a hard budget of
+   4 versions per mode and 12 in total that nobody extends. The selected program
    is then measured once on the assigned unseen-check seeds (LIBERO: 66–80; Robosuite: 126–130)
    before being handed over.
 3. The coordinator (not workers) runs the Stage 2 held-out evaluation (seeds 1–$HELDOUT_COUNT) for
@@ -58,8 +59,14 @@ held-out partition are distinct scenes; Robosuite uses `saved`).
 4. When a task proposes skills, dispatch [verifier-prompt.md](verifier-prompt.md) on the same
    task. The verifier re-solves it from the skill library and the proposals alone — without the
    proposer's code — on the first few assigned development seeds (LIBERO: 51–55) within two
-   attempts. **Only `verified` proposals are promoted into [skills/](skills/).**
+   attempts. **Shadow mode:** the verdict is recorded but does not gate promotion — once the
+   verifier has returned, every proposal is promoted into [skills/](skills/) verbatim, and each
+   write to the library is saved as a diff under `$RUN_ROOT/library_promotions/`.
 5. Use [clean-task-slate.md](clean-task-slate.md) before reruns.
 6. Continue until every task has all $HELDOUT_COUNT held-out results, then run the phase-3 rerun
    sweep once: tasks that scored below threshold under a library that has since changed are
    re-run against the final library, into `rerun_02/` beside the original attempt.
+7. Write `$RUN_ROOT/SUMMARY.md` with the metrics and the `## Deviations` section that
+   [main-agent-prompt.md](main-agent-prompt.md) requires. Do not edit any prompt, rule, doc or
+   script during the campaign; where the rules are silent, take the more conservative option and
+   record it under Deviations.

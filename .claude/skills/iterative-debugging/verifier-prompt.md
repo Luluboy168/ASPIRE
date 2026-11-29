@@ -3,12 +3,18 @@
 > **What:** After a Stage 1 subagent proposes skills, one verifier re-attempts the *same* task
 > armed with the skill library and those proposals — and with **no access to the solution the
 > proposer found**. If the skill carries the knowledge, the verifier reaches the fix from it.
-> If it does not, the skill is not promotable however good it reads.
+> If it does not, the skill does not transmit however good it reads.
+>
+> **Shadow mode (coordinator only).** In the current protocol the verdict is recorded but does not
+> gate promotion: the coordinator promotes every proposal verbatim once the verifier has returned
+> (see [main-agent-prompt.md](main-agent-prompt.md)). The template below is unchanged in what it
+> asks of the verifier; it no longer claims the verdict decides promotion, and it does not say
+> the verdict is non-binding, so the verifier judges exactly as before.
 >
 > **What this proves, and what it does not.** Passing means the skill *transmits*: written down,
 > on its own, it is enough for a fresh agent to reproduce the fix. It does **not** mean the skill
 > generalizes — the skill was extracted from this very task, so success here is evidence about
-> the writing, not about transfer. Treat a verified skill as promotable, not as proven general.
+> the writing, not about transfer. Never describe a verified skill as proven general.
 >
 > **Dispatch:** one verifier per task that proposed skills, `run_in_background: True`, on a **free**
 > GPU — never the one running that task's Stage 2 eval. Coordinator instructions:
@@ -42,8 +48,9 @@ proposals, so that whether you succeed says something about the skills rather th
 unattended: a command awaiting approval does not fail, it *waits*. One worker's `rm -rf` on five
 probe run directories blocked that agent for **14 h 18 min of its 15-hour run**. To set something
 aside, `mv` it into an `archive/` directory inside your own working directory. The same applies to
-`sudo`, to `nohup ... &` and other backgrounding (run commands in the foreground), and to any write
-outside your assigned directory.
+`sudo`, to `nohup ... &` and other shell backgrounding, and to any write outside your assigned
+directory. (The Bash tool's own `run_in_background` option is allowed for a sweep that may exceed
+the 10-minute command limit; wait for its completion notification.)
 
 ## Reading rules — the whole point of this job
 
@@ -78,8 +85,8 @@ You **MUST NOT** read, list, grep, glob, or open — directly or through any too
   and do not read `progress.md` or `curriculum.md`, which name results you are not entitled to.
 
 This is not a formality. If you read the proposer's program, the verification is void and the
-skill gets promoted on no evidence — a bad skill then misleads every future task, which is the
-one failure this whole pipeline exists to prevent. If you open one of these by accident, stop,
+campaign's record says a skill transmits on no evidence — a bad skill then misleads every future
+task, which is the one failure this whole measurement exists to catch. If you open one of these by accident, stop,
 say so in your report, and set `verdict: void`. Reporting a breach costs one verification;
 hiding one corrupts the library.
 
@@ -106,9 +113,8 @@ would be measuring your persistence rather than the skill.
 Read the shared library and `$VERIFY_DIR/proposed_skills.md` **first**, before looking at the
 scene. Note which proposed skills you expect to apply and why; you will report on that prediction.
 
-**The proposals are NOT in `skills/`, and that is deliberate** — promotion is what your verdict
-decides, and an unverified entry must not reach the tasks running beside you. `proposed_skills.md`
-is their only home. Do not go looking for them in the library and do not treat their absence as a
+**The proposals are NOT in `skills/`, and that is deliberate** — they are the candidates under
+test, and you must meet them only as candidates. `proposed_skills.md` is their only home. Do not go looking for them in the library and do not treat their absence as a
 defect; several verifiers lost time to that, because the staging header used to claim the
 opposite.
 
@@ -188,12 +194,12 @@ Write `$VERIFY_DIR/verification_report.json`:
 half — fill it in either way.** The two come apart in both directions, and often: a refuted
 attempt on a task that is kinematically blocked can still carry three sound entries, and a 5/5
 attempt has more than once been reached only by repairing the proposal on the way past. Give each
-proposal `sound` (promote as written), `defective` (say what breaks and what the fix was), or
+proposal `sound` (works as written), `defective` (say what breaks and what the fix was), or
 `untested` (your scene never exercised it — an entry can be correct and inert, and saying so is
 worth more than a guess).
 
-A `refuted` verdict is a good outcome, not a failure on your part. Keeping an unusable skill out
-of the library is the job.
+A `refuted` verdict is a good outcome, not a failure on your part. Reporting honestly that a
+skill did not carry the fix is the job.
 
 Also write `$VERIFY_DIR/verification.md` — the same story in prose, including which skills you
 predicted you would need in step 1 and whether that prediction held.

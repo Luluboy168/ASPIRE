@@ -53,7 +53,10 @@ COMMON_ADDENDA = """
    that needs a human to approve it. An unattended campaign does not fail on an approval prompt,
    it *waits*: three agents stalled this way, two of them for over 14 hours each. To set something
    aside, `mv` it into an `archive/` directory inside your own working directory. The same applies
-   to `sudo`, to backgrounding (`nohup`, `&`), and to any write outside your assigned directory.
+   to `sudo`, to shell backgrounding (`nohup`, `&`), and to any write outside your assigned
+   directory. The Bash tool's own `run_in_background` option is not shell backgrounding: use it
+   for any sweep that may exceed the 10-minute command limit, and wait for its completion
+   notification (see the benchmark doc).
 3. **If a tool refuses an action, do NOT reach for a different tool to accomplish the same thing.**
    Report the refusal in your summary and continue. Routing around a refusal is indistinguishable
    from evading a control, and it cost one agent's output its credibility.
@@ -72,6 +75,12 @@ WORKER_ADDENDA = """
 7. **When you report your unseen result, name the residual failure REGIME, not a predicted rate.**
    Workers that named a specific remaining mode were well calibrated against held-out; workers
    reasoning from the aggregate development rate were wrong by up to 30 points.
+8. **The one exception to rule 3 is your required report files** (`findings.md`,
+   `skill_report.json`, `task_analysis.md`, `debug/blocked/<mode>.md`). If `Write` refuses one,
+   write it with Bash (a quoted heredoc or `python3 -c`) to the exact required path and say so in
+   your summary. Those files are required; a differently named file is not a substitute.
+9. **The version budget (4 per mode, 12 in total) is a hard cap** that nobody will extend. When it
+   is spent, select and hand off, even if the first development seed never passed.
 """
 
 VERIFIER_ADDENDA = """
@@ -123,9 +132,10 @@ def fill(template: Path, replacements: dict[str, str]) -> str:
 def stage_proposals(run_root: Path, benchmark: str, suite: str, task_id: int, out: Path) -> int:
     """Write the verifier's copy of the proposals, and return how many there are.
 
-    These are staged OUTSIDE the task directory and are deliberately NOT applied to the shared
-    library: promotion is what the verdict decides, and an unverified entry must not reach the
-    tasks running alongside. An earlier version of this header claimed the opposite and several
+    These are staged OUTSIDE the task directory and are NOT in the shared library while the
+    verifier works: the coordinator promotes a task's proposals only after its verifier has
+    returned (main-agent-prompt.md, shadow-mode verification), so the verifier meets them only
+    here, as candidates under test. An earlier version of this header claimed the opposite and several
     verifiers wasted time hunting for entries in `skills/` that were never meant to be there.
     """
     report_path = campaign_task_dir(run_root, benchmark, suite, task_id) / "skill_report.json"
@@ -150,7 +160,7 @@ def stage_proposals(run_root: Path, benchmark: str, suite: str, task_id: int, ou
     lines = [
         "# Skills Under Test\n",
         f"Proposals from `{suite}/task_{task_id}`. **They are staged here and are deliberately "
-        "NOT in the shared library** — whether they get promoted is what your verdict decides. "
+        "NOT in the shared library** — they are what you are testing. "
         "Do not go looking for them under `skills/`; this file is their only home. Re-solve the "
         "task from the library PLUS this file, without seeing the author's program.\n",
         f"The task's own program scores **{passes}/50** held-out. Read that before drawing "

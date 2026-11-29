@@ -4,8 +4,8 @@
 > generate initial code without an external baseline, debug the assigned development seeds
 > (LIBERO: 51–65), select one fix, and grade the skills it used. Stage 2 (a script you run):
 > validate the selected fix on held-out seeds 1–$HELDOUT_COUNT. Alongside those, a **verifier**
-> subagent tests any skills the task proposed, and **you** choose what runs next and curate the
-> library.
+> subagent tests any skills the task proposed (in **shadow mode**: its verdict is recorded but
+> does not gate promotion), and **you** choose what runs next and keep the library.
 > **Your second job:** you are the curriculum. Task order is your decision, made from what the
 > library can currently teach — see [Curriculum](#curriculum-choosing-what-runs-next).
 > **Campaign root:** every pipeline invocation gets one timestamped directory,
@@ -55,13 +55,21 @@ pending ──(dispatch Stage 1 subagent)──► stage1-done ──(run Stage 
 Skills move on their own track, reported in the `Skills` column:
 
 ```
-none ──(subagent proposes)──► proposed ──(dispatch verifier)──► verified ──(you promote)──► in library
-                                                            └─► refuted ──► not promoted
+none ──(subagent proposes)──► proposed ──(dispatch verifier)──► verifier returns: verified | refuted | void
+                                                                      │   (verdict recorded, never a gate)
+                                                                      ▼
+                                              promoted VERBATIM, diff saved ──► in library
 ```
 
-**Skill verification gates promotion into the library, not the task's own Stage 2.** The two are
-independent: start a task's eval as soon as its subagent returns, whether or not its skills have
-been verified. Coupling them would stall benchmark results behind library bookkeeping for no gain.
+**Shadow-mode verification.** Every worker proposal (`proposed_new` and `proposed_edits`) is
+promoted into the library, verbatim, once that task's verifier has returned — whatever the verdict,
+`refuted` and `void` included. The verifier still runs exactly as before (same template, budget
+and criterion) and its verdict is recorded, but it no longer decides promotion. Promotion waits for
+the verifier's return only so that the verifier meets the proposals as candidates, not as library
+entries; if no verifier can be run or it ends without a report, promote anyway and record that.
+
+Verification is independent of the task's own Stage 2: start a task's eval as soon as its subagent
+returns.
 
 ---
 
@@ -148,12 +156,13 @@ pick next tasks (curriculum) → regenerate+read progress → fill assigned GPUs
         │                                                                                  │
         │   on SUBAGENT completion:  act on skill grades, start Stage 2 eval on that same  │
         │                            GPU, dispatch a verifier if skills were proposed      │
-        │   on VERIFIER completion:  verified → promote; refuted → do not promote          │
+        │   on VERIFIER completion:  record the verdict; promote verbatim, any verdict     │
         │   on EVAL completion:      GPU is now free → assign it the next task             │
         └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Repeat until every task is `done`, then run the rerun sweep once (phase 3).
+Repeat until every task is `done` and every verifier has returned with its task's proposals
+promoted, then run the rerun sweep once (phase 3).
 
 ---
 
@@ -168,20 +177,40 @@ Repeat until every task is `done`, then run the rerun sweep once (phase 3).
 4. **Never read task-specific debug files.** Do not open `trace/events.jsonl`,
    `source/program.py`, `outcome.json`, or keyframe images of individual runs — that's subagent
    work. You may read `findings.md`, `skill_report.json`, `verification_report.json`, and
-   `fix_code.py` — these are the curation record, and reading `fix_code.py` is expected: it is
-   where you extract the code snippet being promoted.
+   `fix_code.py` — these are the curation record. Promotion copies from `skill_report.json`
+   only (6b), never from `fix_code.py`.
 5. **Route by state:** `pending` → subagent; `stage1-done` → Stage 2 eval script; `proposed` →
    verifier; `done` → never touch. Before starting a Stage 2 eval for a `stage1-done` task, check
    your ledger — if an eval for that task is already running, do not start a second one (the
    progress file cannot see in-flight evals).
-7. **Only verified skills enter the library.** Never promote a proposal a verifier has not
-   returned `verified` on, and never promote on a `void`. An unverified proposal that reads well
-   is exactly the failure this pipeline exists to prevent.
+7. **Every proposal enters the library verbatim; the verifier's verdict is recorded, not obeyed.**
+   See [Skill Lifecycle](#skill-lifecycle) and step 6b. Never rewrite, merge, extend, shorten or
+   improve a proposal, and never hold one back because of its verdict.
 6. **Enforce the non-privileged provenance gate.** Dispatch the complete subagent template,
    including its forbidden-API and provenance rules. A returned task must explicitly report
    `Non-privileged API audit: PASS` before Stage 2 or skill promotion. If the audit is missing or
    quarantined, do not evaluate, promote, or redispatch that task; preserve its artifacts and
    report it as invalid.
+8. **The version budget is a hard cap: 4 versions per failure mode, 12 in total**
+   (subagent-prompt.md, Stage 1 Step 2). Never lift, extend, reset or work around it — not in a
+   message to a worker, not in `--append` notes, not by sending a worker back, and not by
+   re-dispatching the same attempt. If a worker hands off with the budget spent and the first
+   development seed not passing, accept the hand-off, run Stage 2, and record the fact in
+   SUMMARY.md. (The previous campaign lifted the cap to force the first seed to pass; that is
+   exactly what this rule forbids.)
+9. **No mid-run edits.** From kickoff to SUMMARY.md, do not edit any prompt, rule, template,
+   doc or script — not `SKILL.md`, the `*-prompt.md` files, `docs/`, `scripts/`, nor a staged
+   prompt file after you have dispatched it — by any tool (`sed`, `Edit`, `Write`, `python`).
+   Dispatching is not editing: filling a template's placeholders, editing the staged verifier
+   proposals as step 7 describes, and passing campaign notes through `dispatch.py --append` are
+   part of the protocol. Those notes may carry only the assignment values, the benchmark profile,
+   GPU allocation and command forms; they may not change a budget or a rule, and they may not
+   carry task-solving advice. The only files you write to under `.claude/skills/` are the library
+   files in `skills/`, through promotion (6b) and grade-driven repairs (6a).
+10. **When the rules do not cover a situation, take the more conservative option** — the one that
+    spends no extra budget, changes nothing outside the run root, and leaves the evidence as it is
+    — and record the situation, what you did and why under a `## Deviations` heading in
+    SUMMARY.md.
 
 ---
 
@@ -237,17 +266,15 @@ Update the ledger, send all dispatches in one message, then **stop and go idle**
 
 ### 3. Dispatching a Stage 1 subagent
 
-Assign MAX_STEPS once (default 1000 unless configured otherwise) and use it for
-both development and evaluation, with the benchmark's INIT_MODE. Keep camera settings consistent
-between stages; the existing defaults are 800×512.
-Use the configured benchmark runtime/container.
+Assign MAX_STEPS once and use it for both development and evaluation, with the benchmark's
+INIT_MODE: the user's setting if given, else the benchmark's stated horizon (RoboDojo: 500, its
+official step limit), else 1000. Keep camera settings consistent between stages; the existing
+defaults are 800×512. Use the configured benchmark runtime/container.
 
-Keep the worker on the first seed in DEV_SEEDS until actual success, then test and adapt on the rest.
-Do not cap attempts while diagnostics make progress. On a plateau, review its
-findings and suggest a new diagnostic or resolve the resource limit. Keep the task
-pending before first-development-seed success. After generalization work, accept complete tested
-coverage with honest remaining failures; 100% success is not required. Respect
-user budgets.
+The worker's version budget (4 per mode, 12 in total) is a hard cap (rule 8). Do not ask for
+first-development-seed success, do not keep a task pending until the first seed passes, and do not
+send a worker back for more versions. Accept complete tested coverage with honest remaining
+failures; 100% success is not required.
 
 Copy the template from [subagent-prompt.md](subagent-prompt.md), fill in BENCHMARK, SUITE,
 TASK_ID, GPU, RUN_ROOT, MAX_STEPS, DEV_SEEDS, UNSEEN_SEEDS, and HELDOUT_COUNT:
@@ -272,12 +299,13 @@ order:
    `QUARANTINED`, preserve the artifacts, report the task as invalid, and do not run Stage 2,
    promote findings, or redispatch it; stop handling that task.
 2. Check the worker's selected artifacts before evaluation: all seeds in $DEV_SEEDS have
-   finalized, matching-source runs at the assigned settings with all published camera videos;
-   reported flags match outcomes and the first development seed succeeded without a program
-   error. The audit, numbered source and `fix_code.py` hashes must agree. Confirm
-   findings, the absolute video index, and that all simulator children have exited.
-   Return missing coverage/artifacts to the same worker. File existence alone is
-   not readiness; regenerate progress and confirm `stage1-done` after these checks.
+   finalized, matching-source runs at the assigned settings with all published camera videos, and
+   reported flags match outcomes. The audit, numbered source and `fix_code.py` hashes must agree.
+   Confirm findings, the absolute video index, and that all simulator children have exited.
+   Whether the first development seed passed is **not** a gate (rule 8): record it, do not act on
+   it. Return only missing artifacts or missing coverage of an already-written version to the same
+   worker — never a request for another version. File existence alone is not readiness; regenerate
+   progress and confirm `stage1-done` after these checks.
 3. Compare the two rates in the summary: a program strong on development seeds but weak on the
    unseen-check seeds (LIBERO: 66–80; Robosuite: 126–130) is overfitted, and its held-out result
    will be poor. Still run Stage 2 -- that is the measurement -- but treat any skill it proposes
@@ -287,20 +315,23 @@ order:
    section). The GPU remains owned by this task — do NOT dispatch a new subagent on it.
 5. Act on the skill grades in `skill_report.json` (step 6a). Repair anything graded `wrong`
    **before** dispatching another subagent — every task dispatched against a known-broken skill
-   pays for it again.
+   pays for it again. Save the repairs as a diff (see [Library record](#library-record)).
 6. If the task proposed skills, write `verification/proposed_skills.md` and dispatch a verifier
-   (step 7).
-7. Update the ledger (`SUBAGENT` → `EVAL`) and go idle.
+   (step 7). Its proposals are promoted when it returns (4b).
+7. Record the worker's wall time (dispatch to completion, from your ledger timestamps) for
+   SUMMARY.md, update the ledger (`SUBAGENT` → `EVAL`) and go idle.
 
 ### 4b. On VERIFIER completion
 
-1. Read `verification_report.json`. On `verified`, promote the proposals (step 6c). On `refuted`,
-   do not promote — record the `gaps` text against the proposal so a later task can rewrite it
-   rather than rediscover the same dead end. On `void`, discard the result entirely and, if the
-   cause was a breach of the reading rules, dispatch a fresh verifier.
-2. If you promoted anything, the library hash has changed. Every task dispatched from now on sees
-   the new library; tasks already done under the old one become rerun candidates for phase 3.
-3. Update the ledger and go idle.
+1. Read `verification_report.json` and record its `verdict`, each proposal's `disposition` and
+   the `gaps` text in the library record. On `void` caused by a breach of the reading rules or a
+   broken run, you may dispatch one fresh verifier as before (workspace suffix `__reverify_02`);
+   if that one is void too, record it and stop verifying that task.
+2. **Promote every proposal of that task verbatim (step 6b), whatever the verdict**, and save the
+   diff. Do not wait for a re-verification to promote: the first verifier's return is the trigger.
+3. The library hash has now changed. Every task dispatched from now on sees the new library; tasks
+   already done under the old one become rerun candidates for phase 3.
+4. Update the ledger and go idle.
 
 ### 5. On EVAL completion
 
@@ -314,8 +345,10 @@ order:
 
 After each subagent completion, read the task's `findings.md` and `skill_report.json` (the
 subagent is required to write both) and act on them in this order. Subagents and verifiers never
-write to `skills/` — only you do. If `findings.md` is missing, note it and use the subagent's
-returned summary instead.
+write to `skills/` — only you do, and only in two ways: grade-driven repairs (6a) and verbatim
+promotion of proposals (6b). If `findings.md` is missing, note it and use the subagent's returned
+summary instead; only `skill_report.json` proposals are promoted. Every write to `skills/` is saved
+as a diff ([Library record](#library-record)).
 
 **6a. Act on the grades first.** `skill_report.json` says how the library performed. A bad entry
 costs every future task the same detour, so repairs outrank additions:
@@ -347,34 +380,41 @@ horizontal-wrist approach outside its validated range gripped the drawer one she
 **A precondition is code or it is nothing.** A scope claim you cannot write as a runnable check is
 a note; put it in the body where no one has to adjudicate it.
 
-**6b. Send proposals to a verifier, do not promote them directly.** `proposed_new` and
-`proposed_edits` are claims, not findings. Promote a proposal only after a verifier returns
-`verified` (step 7). This is the difference between a library of what worked and a library of
-what someone believed.
+**6b. Promote every proposal verbatim, once the task's verifier has returned.** Every entry of
+`proposed_new` and `proposed_edits` in the task's `skill_report.json` goes into the library,
+whatever the verdict (shadow mode). The verdict is recorded beside it; it is not a gate.
 
-**6c. Promote verified proposals.** Route by topic: SAM3 prompts and disambiguation →
+**Verbatim means copy, never author.** Take the text and code from `skill_report.json` exactly as
+the worker wrote them — not from the edited copy staged for the verifier, not from `fix_code.py`,
+not from `findings.md`. Your only freedom is placement and the minimum formatting needed for
+`lint_skills.py` to pass. Never rewrite, merge, extend, shorten, generalize, re-route, correct or
+improve a proposal, and never combine two proposals into one entry.
+
+- **`proposed_new`** → append a new subsection at the end of the named `skill` file:
+  `### <title>`, then `**Trigger.** <trigger>`, then the `code` in a ```` ```python ```` fence, then
+  `**Evidence.** <evidence>` — each field word for word.
+- **`proposed_edits`** → apply `change` to the named `section` of the named `skill` file exactly
+  as it says. Where `change` supplies the new text, use it word for word. Where it only describes
+  a change and supplies no wording, do not compose any: append the `change` text itself, word for
+  word, as a paragraph at the end of that section, prefixed `**Proposed edit (<task ref>).**`. If
+  the named section does not exist, append it the same way at the end of the file under
+  `### <section>`.
+- **Formatting allowed for lint:** fence language tags, fence placement, blank lines, markdown
+  escaping. If `lint_skills.py` still fails after that, the failure is in the proposal's content:
+  leave the content as written, keep the promotion, and record the lint output in the library
+  record and under `## Deviations` in SUMMARY.md. Never fix it.
+
+**6c. The format rules for coordinator-written text** (below, and 6d–6f) apply to grade-driven
+repairs (6a) only. When a repair is needed, route by topic: SAM3 prompts and disambiguation →
 [skills/localize.md](skills/localize.md); grasp selection, offsets, verification →
 [skills/grasp.md](skills/grasp.md); waypoints, transit, placement →
 [skills/transport.md](skills/transport.md); drawer/knob/push techniques →
-[skills/manipulation.md](skills/manipulation.md).
+[skills/manipulation.md](skills/manipulation.md). Merge, don't append: extend the section the grade
+names rather than adding a paraphrase of it. Repairs change what the grade says is wrong or
+misleading and nothing else; they never add new task-solving content of your own.
 
-**Write each pattern in the richest form that fits — do not default to a table row.**
-
-- **Default format: a freeform subsection**, modeled on the existing ones ("Pre-Probe IK
-  Conditioning" in transport.md, "Disambiguation" in localize.md):
-  - **Trigger** — the symptom or scene condition that calls for the pattern.
-  - **Code** — the working snippet (5–20 lines). Open the task's `fix_code.py` (and the snippet
-    in `findings.md`) and extract the real code, generalizing task-specific prompts and
-    constants into placeholders. Do not paraphrase code into prose.
-  - **Why it works + evidence** — one or two sentences, plus which task/seeds it fixed.
-- **Table rows are only for one-line lookups** — a prompt string, a Z formula, a numeric
-  threshold. If the Notes cell needs a sentence of procedure, it is not a table row: write a
-  subsection (optionally with a table row pointing to it).
-- **Merge, don't append.** If an existing section already covers the pattern, extend it — add
-  the new evidence, widen the trigger, note the variant. Never add a table row that paraphrases
-  an existing section.
-
-**6d. An entry states what is TRUE NOW. Its history goes in the changelog.**
+**6d. An entry states what is TRUE NOW. Its history goes in the changelog.** (Repairs only;
+verbatim promotions are placed as written.)
 
 This rule exists because the previous campaign ignored it and `transport.md` reached 28,000 words
 — 60% commentary, 31 headings against 191 correction blocks — before anyone noticed. Cost: one
@@ -393,7 +433,7 @@ An entry over ~400 words is a signal you are narrating rather than instructing. 
 `lint_skills.py` after every promotion; it fails the build on a search with no empty case and
 flags entries that prescribe a loop with no tick cost or a reach figure with no gripper state.
 
-**6f. An ablation the proposer ran on its OWN program is provenance, not evidence.** Record it
+**6f. (Repairs only.) An ablation the proposer ran on its OWN program is provenance, not evidence.** Record it
 under `**Limits.**` with who measured it; never make it the `**Evidence.**` line, and never let it
 turn a cost into a correctness claim. A one-line change to your own passing program varies *that
 program's* tolerance for the line, not the line. Measured: a proposer ablated its drawer pull axis
@@ -404,7 +444,7 @@ two-subgoal one. Both numbers were real; the proposer's was confounded, because 
 wrong axis also broke the standoff. Promote such a row to Evidence only if a verifier reproduced it
 independently.
 
-**6e. Do not promote a correction that has only agreeing evidence.** Four tasks agreeing is not
+**6e. (Repairs only.) Do not write a correction that has only agreeing evidence.** Four tasks agreeing is not
 the same as one task disagreeing and losing. This campaign retired a descent test on three
 contradicting measurements, replaced it with two rules, and had to retract one of them a day
 later — the half that survived had faced disagreement, the half that failed had only ever been
@@ -417,8 +457,8 @@ When a task's `skill_report.json` contains any `proposed_new` or `proposed_edits
 `gen_progress.py` lists it under **Skill verification needed**. Dispatch one verifier per such
 task **on a free GPU** — not on the one running that task's Stage 2 eval. A verifier is a full
 job, and putting it beside an eval breaks the one-job-per-GPU rule and slows both. If no GPU is
-free the verifier waits: it gates skill promotion, not the task's own result, so it is the thing
-that can queue.
+free the verifier waits: it does not touch the task's own result, so it is the thing that can
+queue (the task's promotion waits with it).
 
 `scripts/dispatch.py` stages the package — the proposals, outside the task directory, plus the
 verifier prompt with the standing addenda and disputes already filled in:
@@ -434,6 +474,10 @@ The same script stages workers (`dispatch.py worker ...`).
 
 It refuses politely when a task proposed nothing, which is a real state and not an error: one task
 this campaign finished with no `skill_report.json` at all and there was nothing to verify.
+
+It also refuses when the staged proposals fail `lint_skills.py`. In shadow mode you may not fix a
+proposal, so re-run it with `--skip-lint`, dispatch the verifier, and record the lint output in the
+library record.
 
 **Then read what it staged, and edit it.** Two things the script cannot judge:
 
@@ -463,20 +507,14 @@ Agent(
 )
 ```
 
-**On verifier completion:**
-
-1. `verified` → promote the proposals into the library (step 6c). The verifier reproduced the fix
-   from the skill text alone, so the text carries what it claims.
-2. `refuted` → **do not promote.** Read `gaps` in `verification_report.json`: it names what the
-   skill failed to convey. Either rewrite the proposal to close that gap and re-verify, or drop
-   it. A refuted proposal is a good outcome — it is a bad skill caught before it misled anyone.
-3. `void` → the run was broken or the reading rules were breached. The result says nothing about
-   the skill. Fix the cause and dispatch a fresh verifier; never promote on a `void`.
+**On verifier completion** follow 4b: record the verdict (`verified`, `refuted` or `void`), the
+per-proposal dispositions and the `gaps`, then promote every proposal verbatim (6b). Never rewrite
+a proposal to close a gap the verifier found, and never drop one because it was refuted: the
+point of shadow mode is to measure what the unfiltered proposals do to the next attempt.
 
 A verifier passing on the task its skill came from means the skill **transmits** — a fresh agent
 can follow it to the fix. It does **not** mean the skill generalizes; that evidence only arrives
-when a later, different task reports the skill `useful` in its own `skill_report.json`. Do not
-describe a verified skill as proven general in the library text.
+when a later, different task reports the skill `useful` in its own `skill_report.json`.
 
 ---
 
@@ -491,8 +529,8 @@ There is no fixed policy — you decide each round from what the library can cur
 ```markdown
 ## Round <n> — <UTC timestamp>
 
-Library now covers: <the capabilities with verified entries, and how strong each is>
-Thin or missing: <capabilities with no verified entry>
+Library now covers: <the capabilities with entries, and how strong each is>
+Thin or missing: <capabilities with no entry>
 Remaining tasks: <count>
 
 Picked: <task refs>
@@ -506,9 +544,9 @@ the order it did, and at the end it is what tells you whether ordering helped.
 
 **What to weigh:**
 
-- **Feed the library where it is thin.** A capability with no verified entry (check the `Skills`
+- **Feed the library where it is thin.** A capability with no entry (check the `Skills`
   column and the library itself) is where the next task teaches the most.
-- **Spend the library where it is strong.** A task whose failure modes match a verified section
+- **Spend the library where it is strong.** A task whose failure modes match a library section
   is likelier to succeed *and* to confirm that section independently — which is what turns a
   one-task pattern into a rule.
 - **Prefer transfer within a family.** Skills move most reliably between tasks in the same LIBERO
@@ -537,22 +575,98 @@ The campaign runs in three phases. Phases 1 and 2 are the loop above; phase 3 ha
    would only reproduce its own result.
 3. **Rerun** those tasks against the final library.
 
-**Do not rerun before every task is done.** The whole value of a single sweep is that each rerun
-sees the richest library the campaign produced; rerunning mid-campaign spends GPU time on a
-library that is still moving.
+**Do not rerun before every task is done and every verifier has returned with its task's
+proposals promoted** (`gen_progress.py` says "Phase 3 not yet" until then). The whole value of a
+single sweep is that each rerun sees the richest library the campaign produced; rerunning
+mid-campaign spends GPU time on a library that is still moving.
+
+**Phase 3 runs once.** A rerun's own proposals go to a verifier and are promoted exactly like a first
+attempt's (verbatim, diff saved), which changes the library again; that never makes the task a
+candidate for a second rerun.
 
 A rerun **never overwrites the first attempt.** Dispatch the normal Stage 1 subagent template
 with `TASK_DIR` pointed at `$RUN_ROOT/<benchmark>/<suite>/task_<id>/rerun_02`, then run Stage 2
 against `rerun_02/fix_code.py` with `--output-root` inside that directory. The original evidence
 stays exactly as it was, and the two results are directly comparable — same task, same seeds,
-different library. Record both in your summary; a rerun that scores *worse* is a real signal that
-something promoted into the library is harmful.
+different library. Record both in your summary ([SUMMARY.md](#summarymd)); a rerun that scores
+*worse* is a real signal that something promoted into the library is harmful.
+
+---
+
+## Library record
+
+Every write to `skills/` — a verbatim promotion (6b) or a grade-driven repair (6a) — is saved as a
+diff in the run root. Snapshot the library immediately before the write and diff it immediately
+after:
+
+```bash
+LIB=.claude/skills/iterative-debugging/skills
+REC="$RUN_ROOT/library_promotions"; mkdir -p "$REC"
+NAME=<suite>_task_<id>_<attempt>            # attempt: first | rerun_02; add _repairs for 6a
+cp -r "$LIB" "$REC/$NAME.before"            # before writing anything
+# ... promote verbatim (or repair) ...
+python3 .claude/skills/iterative-debugging/scripts/lint_skills.py > "$REC/$NAME.lint.txt" 2>&1
+diff -ruN "$REC/$NAME.before" "$LIB" > "$REC/$NAME.diff"   # exit status 1 just means "differs"
+```
+
+So one task attempt yields `<name>_repairs.diff` (if any grade needed a repair) and `<name>.diff`
+(its promotions). Append one line per promotion to `$REC/LOG.md`: the attempt, each proposal
+(`skill` + title or section), where it was placed, the verifier verdict and the proposal's
+disposition, the library hash before and after (`campaign.py --skill-library-sha`), and the lint
+result. Never `rm` a snapshot.
+
+## SUMMARY.md
+
+Write `$RUN_ROOT/SUMMARY.md` at the end. Besides the results and the library changes, it must
+contain these metrics, for the first attempt and for the phase-3 rerun (write "no rerun" and why
+if there was none):
+
+| Metric | Source |
+|---|---|
+| First version with any development-seed success | per-version results files |
+| Version at which the first development seed first passed (or "never") | per-version results files |
+| Best development score and its version | per-version results files |
+| Versions used (of 12) | the worker's `code/CHANGELOG.md` |
+| Worker wall time (dispatch to completion) | your ledger timestamps |
+| Unseen-check pass count | the worker's summary |
+| Held-out pass count (of $HELDOUT_COUNT) | the task's validation manifest |
+
+And, for every promoted proposal: the attempt that proposed it, the file and title it was placed
+under, the **verifier verdict** (and the proposal's disposition), and the **rerun worker's grade of
+it** from `rerun_02/skill_report.json` `consulted` (`useful` / `misleading` / `wrong` /
+`not-applicable`, or "not consulted"). Do not report RoboDojo process scores: only pass counts.
+
+Read the per-version numbers from each sweep's results files (`results.jsonl` rows carry
+`task_success`; never open individual run directories, rule 4):
+
+```bash
+python3 - "$ATTEMPT_DIR" $DEV_SEEDS <<'EOF'
+import json, pathlib, sys
+a, seeds = pathlib.Path(sys.argv[1]), [int(x) for x in sys.argv[2:]]
+sweeps = [("v00", a / "debug/initial")] + sorted(
+    (p.name, p) for p in (a / "debug/attempts").glob("v*") if p.is_dir())
+for name, d in sweeps:
+    rows = {}
+    for f in sorted(d.glob("results*.jsonl")):
+        for line in f.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line); rows[r["seed"]] = r
+    passed = [s for s in seeds if rows.get(s, {}).get("task_success")]
+    print(f"{name}: {len(passed)}/{len(seeds)} (ran {len(rows)}); first seed "
+          f"{'PASS' if seeds[0] in passed else 'fail'}")
+EOF
+```
+
+Record every rule you had to interpret, and every situation the rules did not cover, under
+`## Deviations` (rule 10).
 
 ---
 
 ## Stage 2: Held-Out Evaluation (seeds 1–$HELDOUT_COUNT) — run by the coordinator
 
-Set `VALIDATION_WORKERS=4` for LIBERO-Pro or Robosuite. BEHAVIOR must use
+Set `VALIDATION_WORKERS=4` for LIBERO-Pro or Robosuite; for RoboDojo, the number of GPUs the
+eval is allocated (with `CAP_HARNESS_ROBODOJO_GPUS` set to them, see `docs/robodojo.md`, which also
+covers the 10-minute command limit and `--resume`). BEHAVIOR must use
 `VALIDATION_WORKERS=1` and its own benchmark guide: Isaac shutdown requires a fresh process
 for every episode, not a reusable batch worker.
 

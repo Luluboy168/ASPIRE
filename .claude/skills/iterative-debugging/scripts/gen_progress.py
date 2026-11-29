@@ -203,17 +203,22 @@ def skill_state(attempt_dir: Path, verify_dir: Path) -> tuple[str, int]:
     workspace outside the task tree, because a verifier that can see the task
     directory can see the answer it is supposed to rediscover.
 
-    Skill verification is deliberately *not* part of the task lifecycle: it
-    gates promotion into the shared library, not the task's own held-out
-    evaluation, so the two proceed independently.
+    Skill verification is deliberately *not* part of the task lifecycle, and in
+    shadow mode it does not gate promotion either: the coordinator promotes every
+    proposal verbatim once the verifier has returned, whatever its verdict, and
+    records the verdict. It runs independently of the task's held-out evaluation.
 
     Returns one of:
       missing   -- no report at all; Step 6 is required, so this is a gap
       invalid   -- a report that cannot be trusted (see validate_skill_report)
       none      -- a valid report proposing nothing, which is a real result
-      proposed  -- proposals are waiting for a verifier
+      proposed  -- proposals are waiting for a verifier (and so for promotion)
       verified  -- a verifier reproduced the fix from the proposals alone
-      refuted   -- a verifier could not, so the proposals are not promotable
+      refuted   -- a verifier could not
+
+    A `void` verdict leaves the state at `proposed`: it says nothing about the
+    skill. (For the phase-3 gate, main() treats any returned report, void
+    included, as a returned verifier.)
 
     `missing` and `invalid` are distinct from `none` on purpose. Collapsing
     them let a malformed report read exactly like a task that had nothing to
@@ -290,9 +295,11 @@ def main() -> None:
         " `pending` Stage 1 and final code selection required"
     )
     lines.append(
-        "**Skills key:** `proposed` = awaiting a verifier | `verified` = a verifier reproduced"
-        " the fix from the skill alone, promotable | `refuted` = it could not, do not promote |"
-        " `invalid`/`missing` = the report cannot be graded, and the task's findings are stranded"
+        "**Skills key:** `proposed` = awaiting a verifier (promotion follows its return) |"
+        " `verified` = a verifier reproduced the fix from the skill alone | `refuted` = it could"
+        " not | the verdict is recorded and does not gate"
+        " promotion (shadow mode) | `invalid`/`missing` = the report cannot be graded, and the"
+        " task's findings are stranded"
     )
     lines.append(f"**Skill library:** `{current_library}` (content hash of `skills/`)")
     lines.append("")
@@ -301,6 +308,7 @@ def main() -> None:
     stage1_done_tasks = []
     stage1_running_tasks = []
     verify_tasks = []
+    awaiting_verifier = []  # proposals whose verifier has not returned any report yet
     unusable_reports = []
     rerun_candidates = []
     group_rows: dict[tuple[str, str], list] = {}
@@ -350,12 +358,16 @@ def main() -> None:
             stage1_running_tasks.append(ref)
         if skills == "proposed":
             verify_tasks.append(f"{ref} ({proposal_count} proposal(s))")
+            if not (verify_dir / "verification_report.json").is_file():
+                awaiting_verifier.append(ref)
         elif skills in ("missing", "invalid") and status not in ("pending", "stage1-running"):
             unusable_reports.append(
                 f"{ref} — skill_report.json is {skills}; run "
                 "`campaign.py --validate-skill-report` on it"
             )
-        if status == "done" and trials:
+        # Phase 3 runs once: an attempt that is already a rerun is never a candidate,
+        # even though its own promotions have since changed the library hash.
+        if status == "done" and trials and rerun_label is None:
             # A rerun is only worth GPU time when the library actually moved on
             # since this task ran; a weak result under the *current* library
             # would just be reproduced.
@@ -382,7 +394,10 @@ def main() -> None:
                 lines.append(f"- {ref}")
             lines.append("")
         if verify_tasks:
-            lines.append("**Skill verification needed** (dispatch a verifier subagent):")
+            lines.append(
+                "**Skill verification needed** (dispatch a verifier subagent; this task's"
+                " proposals are promoted verbatim once it returns, and phase 3 waits for that):"
+            )
             for ref in verify_tasks:
                 lines.append(f"- {ref}")
             lines.append("")
@@ -425,7 +440,23 @@ def main() -> None:
 
     # The rerun sweep is phase 3: it runs once, after every task is done, so
     # each reruns against the richest library the campaign produced.
-    all_done = not pending_tasks and not stage1_done_tasks and not stage1_running_tasks
+    # Promotion waits for each task's verifier, so the library is not final -- and
+    # the rerun candidates are not known -- until no verification is outstanding.
+    all_done = (
+        not pending_tasks
+        and not stage1_done_tasks
+        and not stage1_running_tasks
+        and not awaiting_verifier
+    )
+    if not all_done and awaiting_verifier and not (
+        pending_tasks or stage1_done_tasks or stage1_running_tasks
+    ):
+        lines.append(
+            "**Phase 3 not yet:** every task is done, but verification (and so promotion) is"
+            " still outstanding. Rank rerun candidates only after it returns and its proposals"
+            " are promoted."
+        )
+        lines.append("")
     if rerun_candidates:
         lines.append("## Rerun sweep")
         lines.append("")

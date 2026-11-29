@@ -21,7 +21,7 @@ TASK_ID:   <integer task id>
 GPU:       <assigned simulation GPU>
 RUN_ROOT:  <campaign root, e.g. outputs/runs/2026-07-09_14-32-00>
 
-MAX_STEPS: <campaign comparison limit; default 1000 unless explicitly configured>
+MAX_STEPS: <campaign comparison limit, set by the coordinator: the benchmark's stated horizon (RoboDojo: 500), else 1000>
 DEV_SEEDS: <development seed list from campaign.json>
 UNSEEN_SEEDS: <unseen-check seed list from campaign.json>
 HELDOUT_COUNT: <heldout_count from campaign.json; coordinator-owned seeds 1..N>
@@ -64,19 +64,24 @@ You have full tool access (Bash, Read, Write, Edit, Glob, Grep).
   Every `cap-harness run` must use one of the exact `--output-root` values defined in Stage 0.
   Never create any other directory under `outputs/`, and never write run artifacts to `/tmp`.
 - **If a tool refuses an action, do NOT reach for a different tool to accomplish the same thing.**
-  A refusal is a decision, not an obstacle. Two workers have hit a `Write` refusal on
-  `findings.md` and written the file with a shell heredoc instead; that is circumventing a
-  permission boundary, and it is not sanctioned practice however convenient the result. **Write
-  `findings_report.md` instead and say plainly in your returned summary that `Write` refused
-  `findings.md`** — the coordinator will pick it up either way and will fix the underlying
-  conflict. The same applies to any other refusal you meet.
+  A refusal is a decision, not an obstacle.
+  **There is one sanctioned exception: your required report files** (`findings.md`,
+  `skill_report.json`, `task_analysis.md`, `debug/blocked/<mode>.md`). Claude Code blocks
+  subagents from writing report-like files with the `Write` tool; in the previous campaign the
+  worker could not write `findings.md` that way. If `Write` refuses one of these files, write it
+  with Bash to the **exact required path** — a quoted heredoc
+  (`cat > "$TASK_DIR/findings.md" <<'EOF'` ... `EOF`) or `python3 -c` — and say in your returned
+  summary that you did. The file is required at that path; a differently named file is not a
+  substitute. Every other refusal stands: report it and continue.
 - **Never run `rm`, and never run anything else that needs a human to approve it.** A campaign
   runs unattended: a command awaiting approval does not fail, it *waits*. One worker's `rm -rf`
   on five probe run directories blocked that agent for **14 h 18 min of its 15-hour run** — the
   task's real work took 44 minutes. To set something aside, `mv` it into `$TASK_DIR/archive/`.
   If something genuinely must be deleted, leave it and name it in `findings.md`. The same applies
-  to `sudo`, to `nohup ... &` and other backgrounding (run commands in the foreground), and to any
-  write outside `$TASK_DIR`.
+  to `sudo`, to `nohup ... &` and other shell backgrounding, and to any write outside `$TASK_DIR`.
+  The Bash tool's own `run_in_background` option is different: the tool tracks the process and
+  notifies you when it exits, and it is the sanctioned way to run a sweep that may exceed the
+  10-minute command limit (see the benchmark doc, e.g. `docs/robodojo.md`).
 
 ---
 
@@ -97,7 +102,9 @@ happens later, run by the coordinator — not you.)
 **FORBIDDEN** (use any of these and results are invalid): native simulator access or unwrapping
 (`env.handle.env`, `sim.data.*`, `sim.model.*`, `sim.forward()`, `inner.parsed_problem`,
 `inner._eval_predicate`, `inner.obj_body_id`, `env._step_once()`), raw reward/success inspection,
-manual physics stepping, reading `.bddl`/`.xml`/`.urdf` asset files for geometry, hardcoded world
+manual physics stepping, reading `.bddl`/`.xml`/`.urdf` asset files for geometry, reading the
+benchmark's own task, reward or layout source (for RoboDojo, anything in its checkout — see
+`docs/robodojo.md`, which states the success criteria), hardcoded world
 poses / object dimensions / pixel locations / seed-specific behavior that perception can derive.
 
 This contract applies unchanged when `BENCHMARK` is `libero-pro` or `robosuite` (and remains the
@@ -249,7 +256,7 @@ CUDA_VISIBLE_DEVICES=$GPU MUJOCO_EGL_DEVICE_ID=$GPU \
   --benchmark $BENCHMARK --suite $SUITE --task-id $TASK_ID --seeds $DEV_SEEDS \
   --program "$TASK_DIR/code/v00_initial.py" \
   --output-root "$TASK_DIR/debug/initial" --flat-run-dir --init-mode "$INIT_MODE" \
-  --workers 4 --log-dir "$TASK_DIR/debug/logs/v00" \
+  --max-steps "$MAX_STEPS" --workers 4 --log-dir "$TASK_DIR/debug/logs/v00" \
   --results-jsonl "$TASK_DIR/debug/initial/results.jsonl"
 ```
 
@@ -258,6 +265,12 @@ interpreter per seed and puts a large development sweep over the 10-minute comma
 it is killed mid-sweep. Each seed still builds its own environment and its own run directory; only
 the interpreter is shared, and `results.jsonl` grows as seeds finish, so an interrupted sweep keeps
 what it completed. Lower `--workers` if your GPU is shared.
+
+**A `run-batch` sweep can itself exceed the 10-minute ceiling** on a slow simulator (RoboDojo:
+Isaac start-up alone has taken ~7 minutes). Start such sweeps with the Bash tool's
+`run_in_background` option and wait for the completion notification, or split the seed list. If a
+sweep was cut off, re-run only its missing seeds as the benchmark doc describes (`run-batch`
+empties the results file it is given, so the re-run needs a new one).
 
 ---
 
@@ -335,7 +348,7 @@ CUDA_VISIBLE_DEVICES=$GPU MUJOCO_EGL_DEVICE_ID=$GPU \
   --benchmark $BENCHMARK --suite $SUITE --task-id $TASK_ID --seeds $DEV_SEEDS \
   --program "$TASK_DIR/code/v<NN>_<slug>.py" \
   --output-root "$TASK_DIR/debug/attempts/v<NN>" --flat-run-dir --init-mode "$INIT_MODE" \
-  --workers 4 --log-dir "$TASK_DIR/debug/logs/v<NN>" \
+  --max-steps "$MAX_STEPS" --workers 4 --log-dir "$TASK_DIR/debug/logs/v<NN>" \
   --results-jsonl "$TASK_DIR/debug/attempts/v<NN>/results.jsonl"
 ```
 
@@ -346,13 +359,19 @@ in CHANGELOG (`v01 — perception: ... → 9/15`), then:
 - **Same or fewer** — the fix traded one mode for another. Say which seeds regressed, and either
   repair it or revert to the better version before continuing.
 
-**Budget: 3 versions per mode, 8 in total.** A mode still unfixed after 3 is blocked; write
+**Budget: 4 versions per mode, 12 in total** (numbered fix versions `v01`–`v12`; `v00` and
+observation-only probes do not count). A mode still unfixed after 4 is blocked; write
 `$TASK_DIR/debug/blocked/<mode>.md` (`## Root Cause`, `## Details`, `## What Was Tried`) and move
 to the next mode. Do not spend the remaining budget on it.
 
+**The budget is a hard cap.** Nobody will extend it, the coordinator included. When the twelfth
+version has been scored, or every remaining mode is blocked, go straight to Step 3 and hand off —
+also when the first development seed has never passed. An honest hand-off with the budget spent is
+a result; a thirteenth version is not.
+
 **Live inspection** — there is no REPL, so probe with an observation-only program: collect what
 you need into `result`, run it with `--output-root "$TASK_DIR/debug/explore" --flat-run-dir
---no-videos --init-mode seeded`, and read `source/program-result.json` and `media/overlays/`.
+--no-videos --init-mode "$INIT_MODE"`, and read `source/program-result.json` and `media/overlays/`.
 Start from [scripts/scene_snapshot.py](scripts/scene_snapshot.py) (copy into `$TASK_DIR/code/` as
 `probe_<slug>.py`; probes are not numbered versions).
 
@@ -379,7 +398,7 @@ CUDA_VISIBLE_DEVICES=$GPU MUJOCO_EGL_DEVICE_ID=$GPU \
   --benchmark $BENCHMARK --suite $SUITE --task-id $TASK_ID --seeds $UNSEEN_SEEDS \
   --program "$TASK_DIR/fix_code.py" \
   --output-root "$TASK_DIR/debug/holdout" --flat-run-dir --init-mode "$INIT_MODE" \
-  --workers 4 --log-dir "$TASK_DIR/debug/logs/holdout" \
+  --max-steps "$MAX_STEPS" --workers 4 --log-dir "$TASK_DIR/debug/logs/holdout" \
   --results-jsonl "$TASK_DIR/debug/holdout/results.jsonl"
 ```
 
@@ -387,12 +406,13 @@ A measurement, not another debugging round. **Do not fix anything against these 
 run them twice** — tune against them and they stop being unseen, and the check is worth nothing.
 
 Report both numbers. A high rate on the debug seeds and a low one here is an overfitted program,
-and saying so beats a confident hand-off: the coordinator can weigh it before promoting anything
-you propose.
+and saying so beats a confident hand-off: the coordinator records it beside anything you propose.
 
 ### Step 5 — Write findings.md (REQUIRED)
 
-Write `$TASK_DIR/findings.md` for the coordinator to promote reusable findings. Format:
+Write `$TASK_DIR/findings.md` for the coordinator to promote reusable findings. If the `Write`
+tool refuses it, write it with Bash to this exact path (see the report-file exception in your
+scope rules). Format:
 
   # Findings: $BENCHMARK/$SUITE/task_$TASK_ID
 
@@ -412,8 +432,8 @@ Write `$TASK_DIR/findings.md` for the coordinator to promote reusable findings. 
    - target skill file: localize.md | grasp.md | transport.md | manipulation.md
    - trigger: the symptom or scene condition that calls for it
    - the exact working code snippet (5–20 lines) copied from your fix, in a fenced code block —
-     the coordinator promotes this snippet nearly verbatim; a prose description of code is not
-     promotable
+     a prose description of code is not usable. Anything you want in the library must also be a
+     proposal in `skill_report.json` (Step 6): proposals are what the coordinator promotes
    - evidence: which seeds it flipped on this task
    If nothing generalizes beyond this task, write "none".>
 
@@ -497,7 +517,8 @@ Rules:
 - **Write each proposal so a stranger can follow it, and propose only what you have evidence
   for.** It will be tested: a verifier re-solves this task from your proposal and the library
   alone — not your program, not your findings, not your run artifacts. Anything you leave implicit
-  is not in the skill, and a proposal that fails that test is not promoted.
+  is not in the skill. Your proposal text is also what enters the library, word for word: the
+  coordinator places it but does not rewrite, complete or correct it.
 - Consulted nothing and propose nothing? Write the file with empty lists. An empty report is a
   result; a missing one is a hole in the record.
 
@@ -551,8 +572,9 @@ Stage 1 Results:
   Unseen check:        <n>/<total unseen-check seeds>
   Failure modes fixed:  <mode: seeds it cost>
   Failure modes blocked: <mode + root cause>
+  Versions used: <n>/12 (v00 not counted); first development seed passed: yes (v<NN>)/no
   fix_code.py written: yes/no
-  findings.md written: yes/no
+  findings.md written: yes/no (with Write / with Bash after a Write refusal)
   skill_report.json written: yes/no
   Non-privileged API audit: PASS/QUARANTINED (<reason if quarantined>)
 
