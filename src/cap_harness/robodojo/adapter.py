@@ -15,7 +15,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import contextlib
+from datetime import datetime, timezone
+import hashlib
 import io
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
 from types import MappingProxyType
 from typing import Any
 
@@ -84,6 +91,49 @@ def pose_from_xyz_wxyz(values: Any, frame: str = BASE_FRAME) -> Pose:
 
 def pose_to_xyz_wxyz(pose: Pose) -> list[float]:
     return [float(v) for v in pose.position] + [float(v) for v in pose.quaternion_wxyz]
+
+
+PRIVATE_DIR_ENV_VAR = "CAP_HARNESS_PRIVATE_DIR"
+"""Directory for evaluator-only episode records (official score, final object state)."""
+PRIVATE_RECORD_SCHEMA_VERSION = 1
+
+
+def _private_record_name(run_dir: str | Path | None, seed: int | None) -> str:
+    """``<seed>__<run-dir name>__<hash of its absolute path>.json``: unique and traceable."""
+    seed_part = "seed-unknown" if seed is None else f"{int(seed):04d}"
+    if run_dir is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        return f"{seed_part}__no-run-dir__{stamp}-{os.getpid()}.json"
+    path = Path(run_dir).resolve()
+    digest = hashlib.sha256(str(path).encode()).hexdigest()[:10]
+    return f"{seed_part}__{path.name}__{digest}.json"
+
+
+def _private_error(root: Path, context: str) -> None:
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "_errors.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"--- {datetime.now(timezone.utc).isoformat()} {context}\n")
+            stream.write(traceback.format_exc())
+    except Exception:
+        pass
+
+
+def _quat_wxyz_to_matrix(quaternion: Any) -> np.ndarray:
+    w, x, y, z = (float(v) for v in np.asarray(quaternion, dtype=np.float64).reshape(4))
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def _angle_deg(first: np.ndarray, second: np.ndarray) -> float:
+    first = first / np.linalg.norm(first)
+    second = second / np.linalg.norm(second)
+    return float(np.degrees(np.arccos(np.clip(np.dot(first, second), -1.0, 1.0))))
 
 
 class RoboDojoAdapter:
@@ -567,6 +617,238 @@ class RoboDojoAdapter:
             return None
         scores = env.reward_manager.get_score()
         return None if scores is None else float(scores[0])
+
+    # ------------------------------------------------------------------ private evaluation record
+    def write_private_record(
+        self,
+        *,
+        run_dir: str | Path | None,
+        program_ok: bool | None,
+        task_success: bool | None,
+        termination_reason: str | None,
+    ) -> Path | None:
+        """Write RoboDojo's score and final object state to ``$CAP_HARNESS_PRIVATE_DIR``.
+
+        Off unless the variable is set. Runtime-only evaluator bookkeeping: nothing is printed,
+        nothing is returned to generated programs, and nothing lands in the run directory. Never
+        raises; failures go to ``_errors.log`` in the private directory.
+        """
+        directory = os.environ.get(PRIVATE_DIR_ENV_VAR, "").strip()
+        if not directory:
+            return None
+        root = Path(directory)
+        try:
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                record = self._private_record(
+                    run_dir=run_dir,
+                    program_ok=program_ok,
+                    task_success=task_success,
+                    termination_reason=termination_reason,
+                )
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / _private_record_name(run_dir, self._seed)
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(json.dumps(record, indent=2, sort_keys=True, default=str) + "\n")
+            temporary.replace(path)
+            return path
+        except Exception:
+            _private_error(root, f"run_dir={run_dir} seed={self._seed}")
+            return None
+
+    def _private_record(
+        self,
+        *,
+        run_dir: str | Path | None,
+        program_ok: bool | None,
+        task_success: bool | None,
+        termination_reason: str | None,
+    ) -> dict[str, Any]:
+        errors: list[str] = []
+
+        def attempt(label: str, compute: Callable[[], Any]) -> Any:
+            try:
+                return compute()
+            except Exception as exc:
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+                return None
+
+        resolved_dir = None if run_dir is None else str(Path(run_dir).resolve())
+        record: dict[str, Any] = {
+            "schema_version": PRIVATE_RECORD_SCHEMA_VERSION,
+            "written_at": datetime.now(timezone.utc).isoformat(),
+            "run_dir": resolved_dir,
+            "run_id": None if run_dir is None else Path(run_dir).name,
+            "task": None if self._metadata is None else self._metadata.task_name,
+            "seed": self._seed,
+            "eval_seed": self._eval_seed,
+            "layout_id": self._layout_id,
+            "program_ok": program_ok,
+            "task_success": task_success,
+            "termination_reason": termination_reason,
+            "steps": self._elapsed_steps,
+            "success_observed_step": self._success_observed_step,
+        }
+        env = self._env
+        if env is None:
+            errors.append("no live RoboDojo environment")
+            record["errors"] = errors
+            return record
+        native_success = attempt("native_success", self.check_success)
+        record["native"] = attempt(
+            "native_flags",
+            lambda: {
+                "success": bool(native_success),
+                "end_flag": bool(env.end_flag[0]),
+                "success_flag": bool(env.success[0]),
+                "take_action_cnt": int(env.take_action_cnt[0]),
+                "step_lim": int(env.step_lim),
+            },
+        )
+        process_score = attempt("process_score", self.native_score)
+        record["process_score"] = process_score
+        # RoboDojo's run_eval: a successful episode scores 1.0 (100), otherwise the process
+        # score / 100. Recorded here on the 0-100 scale.
+        record["score"] = (
+            100.0 if native_success else (None if process_score is None else float(process_score))
+        )
+        reward_manager = getattr(env, "reward_manager", None)
+
+        def check(entry: Any) -> bool:
+            return bool(reward_manager.check_once(entry, 0))
+
+        record["tubes"] = attempt("tubes", lambda: self._private_object_states(env, check))
+        record["grippers"] = attempt(
+            "grippers",
+            lambda: {
+                arm: {
+                    "measured_open_fraction": self._measured_gripper(arm),
+                    "commanded_open_fraction": self.commanded_gripper(arm),
+                }
+                for arm in self.ARMS
+            },
+        )
+        record["arms"] = attempt("arms", lambda: self._private_arm_states(env))
+        checks: dict[str, Any] = {}
+        if reward_manager is not None:
+            checks["all_gripper_open_0.8"] = attempt(
+                "all_gripper_open",
+                lambda: check(reward_manager.is_all_gripper_open(open_threshold=0.8)),
+            )
+            checks["all_robot_back_to_origin"] = attempt(
+                "back_to_origin", lambda: check(reward_manager.all_robot_back_to_origin())
+            )
+        record["checks"] = checks
+        tubes = record["tubes"] or []
+        record["tubes_inserted"] = sum(1 for tube in tubes if tube.get("inserted"))
+        record["errors"] = errors
+        return record
+
+    def _private_object_states(
+        self, env: Any, check: Callable[[Any], bool]
+    ) -> list[dict[str, Any]]:
+        """Per-item final state, using the task's own per-item score checks."""
+        options = getattr(env, "_single_item_score_options", None)
+        if not callable(options):
+            return []
+        parser = env.reward_manager.func_parser
+        layout = parser.layout_manager
+        helpers = sys.modules.get(type(parser).__module__)
+        quat_to_mat = getattr(helpers, "quat_to_mat", None) or _quat_wxyz_to_matrix
+        calc_polygon = getattr(helpers, "calc_polygon", None)
+
+        def pose(label: str) -> tuple[np.ndarray, np.ndarray] | None:
+            name = layout.get_instance_name(label=label, env_idx=0)
+            if name is None:
+                return None
+            position, rotation = layout.get_instance_pose(inst_name=name, env_idx=0)
+            return (
+                np.asarray(_to_numpy(position), dtype=np.float64).reshape(-1)[:3],
+                np.asarray(_to_numpy(rotation), dtype=np.float64).reshape(-1)[:4],
+            )
+
+        def z_range(label: str, pose_value: tuple[np.ndarray, np.ndarray]) -> tuple[float, float]:
+            name = layout.get_instance_name(label=label, env_idx=0)
+            bbox = layout.get_instance_bbox_vertices(inst_name=name, env_idx=0)
+            if bbox is None or calc_polygon is None:
+                raise ValueError(f"no bbox for {label!r}")
+            _, low, high = calc_polygon(
+                origin_pose=np.concatenate(pose_value),
+                origin_bbox_points=np.asarray(bbox, dtype=float).reshape(-1, 3),
+            )
+            return float(low), float(high)
+
+        states: list[dict[str, Any]] = []
+        for index, group in enumerate(options()):
+            state: dict[str, Any] = {"index": index, "checks": {}, "errors": []}
+            label = None
+            for entry in group:
+                name, arguments = entry[0], entry[1]
+                label = label or arguments.get("label_A") or arguments.get("label")
+                try:
+                    state["checks"][name] = check(entry)
+                except Exception as exc:
+                    state["checks"][name] = None
+                    state["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+            state["label"] = label
+            state["inserted"] = bool(state["checks"]) and all(
+                value is True for value in state["checks"].values()
+            )
+            try:
+                current = pose(label) if label else None
+                if current is not None:
+                    state["position"] = [float(v) for v in current[0]]
+                    state["quaternion_wxyz"] = [float(v) for v in current[1]]
+                    for entry in group:
+                        name, arguments = entry[0], entry[1]
+                        if name == "is_axis_up":
+                            axis = np.asarray(arguments["axis"], dtype=np.float64)
+                            world = np.asarray(quat_to_mat(current[1])) @ axis
+                            state["tilt_deg"] = _angle_deg(world, np.array([0.0, 0.0, 1.0]))
+                            state["tilt_threshold_deg"] = float(arguments["threshold"])
+                        elif name == "is_A_depth_in_B":
+                            container = arguments["label_B"]
+                            container_pose = pose(container)
+                            if container_pose is None:
+                                continue
+                            bottom, _ = z_range(label, current)
+                            _, top = z_range(container, container_pose)
+                            state["container_label"] = container
+                            state["container_position"] = [float(v) for v in container_pose[0]]
+                            state["bottom_z"] = bottom
+                            state["container_top_z"] = top
+                            # How far the item's bottom sits below the container's top.
+                            state["insertion_depth_m"] = top - bottom
+                            state["required_depth_m"] = float(arguments["z_threshold"])
+            except Exception as exc:
+                state["errors"].append(f"pose: {type(exc).__name__}: {exc}")
+            states.append(state)
+        return states
+
+    def _private_arm_states(self, env: Any) -> dict[str, Any]:
+        states: dict[str, Any] = {}
+        parser = getattr(getattr(env, "reward_manager", None), "func_parser", None)
+        origins = getattr(parser, "robot_origin_endpose", None)
+        for arm in self.ARMS:
+            state: dict[str, Any] = {}
+            if arm in self._home:
+                delta = self._measured_joints(arm) - self._home[arm]
+                state["joint_max_abs_from_home_rad"] = float(np.max(np.abs(delta)))
+            try:
+                robot = self.native_robot(arm)
+                origin = None if not origins else origins[0].get(robot.arm_name)
+                if origin is not None:
+                    current = np.asarray(
+                        _to_numpy(env.robot_manager.get_real_endpose(robot)[0]), dtype=np.float64
+                    )
+                    origin = np.asarray(_to_numpy(origin), dtype=np.float64)
+                    state["ee_distance_from_origin_m"] = float(
+                        np.linalg.norm(current[:3] - origin[:3])
+                    )
+            except Exception as exc:
+                state["error"] = f"{type(exc).__name__}: {exc}"
+            states[arm] = state
+        return states
 
     @staticmethod
     def _terminal_error(terminated: bool, truncated: bool) -> ApiError:

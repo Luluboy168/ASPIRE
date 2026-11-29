@@ -267,6 +267,61 @@ def robodojo_gpus() -> list[str]:
     raw = os.environ.get(ROBODOJO_GPUS_VAR, "")
     return [item.strip() for item in raw.split(",") if item.strip()]
 
+#: Set to 0 to skip the pre-sweep SAM3 health check of a RoboDojo batch.
+SAM3_HEALTHCHECK_VAR = "CAP_HARNESS_SAM3_HEALTHCHECK"
+SAM3_HEALTHCHECK_WAIT_S = 120.0
+SAM3_HEALTHCHECK_INTERVAL_S = 10.0
+
+
+def _sam3_probe() -> bool:
+    from cap_harness.providers.sam3.client import DEFAULT_SAM3_URL, Sam3Provider
+
+    url = os.environ.get("CAP_HARNESS_SAM3_URL", DEFAULT_SAM3_URL)
+    return bool(Sam3Provider(base_url=url).health())
+
+
+def wait_for_sam3(
+    probe: Any = None,
+    *,
+    wait_s: float = SAM3_HEALTHCHECK_WAIT_S,
+    interval_s: float = SAM3_HEALTHCHECK_INTERVAL_S,
+    sleep: Any = time.sleep,
+    clock: Any = time.monotonic,
+) -> bool:
+    """Probe the SAM3 service before a sweep, retrying for up to ``wait_s`` seconds.
+
+    Never raises and never blocks the sweep beyond ``wait_s``: on a persistent failure it logs
+    one line and the sweep proceeds (each tool call still reports its own provider errors).
+    """
+    probe = probe or _sam3_probe
+    deadline = clock() + wait_s
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            healthy = bool(probe())
+        except Exception:
+            healthy = False
+        if healthy:
+            if attempts > 1:
+                print(f"run-batch: SAM3 service ready after {attempts} probe(s)", flush=True)
+            return True
+        remaining = deadline - clock()
+        if remaining <= 0:
+            print(
+                f"run-batch: SAM3 service did not pass its health check after {attempts} "
+                f"probe(s) over {wait_s:.0f} s; starting the sweep anyway",
+                flush=True,
+            )
+            return False
+        if attempts == 1:
+            print(
+                f"run-batch: SAM3 service health check failed; retrying for up to {wait_s:.0f} s",
+                flush=True,
+            )
+        sleep(min(interval_s, remaining))
+
+
 #: How a fresh-process seed is launched; a test substitutes a fake.
 DEFAULT_RUN_COMMAND: tuple[str, ...] = (
     sys.executable,
@@ -513,6 +568,7 @@ def run_seeds(
     runner: str = DEFAULT_RUNNER,
     run_command: Sequence[str] | None = None,
     worker_command: Sequence[str] | None = None,
+    sam3_health_check: bool | None = None,
 ) -> list[SeedResult]:
     """Run ``program_path`` on every seed, returning one record per seed.
 
@@ -584,6 +640,15 @@ def run_seeds(
             on_result(result)
 
     if benchmark in FRESH_PROCESS_BENCHMARKS:
+        if sam3_health_check is None:
+            # Only for real runs: a substituted runner (tests) needs no service.
+            sam3_health_check = (
+                run_command is None
+                and worker_command is None
+                and os.environ.get(SAM3_HEALTHCHECK_VAR, "1").strip() != "0"
+            )
+        if sam3_health_check:
+            wait_for_sam3()
         command = tuple(run_command) if run_command is not None else DEFAULT_RUN_COMMAND
         if os.environ.get(ROBODOJO_BATCH_MODE_VAR) == "fresh":
             for job in jobs:

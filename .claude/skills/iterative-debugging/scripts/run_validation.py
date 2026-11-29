@@ -16,6 +16,11 @@ its own environment. Scoring is unchanged: both paths read the same
 ``outcome.json`` from disk, so they cannot disagree about what a seed did.
 Confirm the two agree on the target machine first --
 ``scripts/check_batch_equivalence.py``.
+
+A seed whose recorded tool calls failed with ``provider_unavailable`` (a shared
+service was unreachable) is re-run once after the sweep; both attempts stay on
+disk, the second is scored, and the row records ``infra_rerun``. Disable with
+``--no-infra-rerun``.
 """
 
 # This is a standalone CLI script; progress/status is reported to stdout by design.
@@ -227,6 +232,14 @@ def parse_args() -> argparse.Namespace:
         metavar="N",
         help="retire a batch worker after N seeds (only with --workers > 1)",
     )
+    parser.add_argument(
+        "--no-infra-rerun",
+        action="store_true",
+        help=(
+            "do not re-run a seed whose tool calls failed with provider_unavailable "
+            "(by default such a seed is re-run once and the rerun is recorded)"
+        ),
+    )
     args = parser.parse_args()
     if args.max_steps is None:
         # Stage 2 IS the measurement, so it must not re-introduce the flat budget
@@ -315,6 +328,58 @@ def update_stage1_validation(program: Path, manifest: dict, manifest_path: Path)
     write_json_atomic(stage1_path, stage1)
 
 
+#: Tool-call failure codes that say the episode never got a fair attempt because a shared
+#: service was unreachable, not because of anything the program did.
+INFRA_FAILURE_CODES = frozenset({"provider_unavailable"})
+INFRA_RERUN_DIR = "infra_rerun"
+
+
+def infra_failure_code(run_dir: Path | None) -> str | None:
+    """The first infrastructure failure code among the run's recorded tool calls, if any."""
+    if run_dir is None:
+        return None
+    path = Path(run_dir) / "source" / "program-result.json"
+    try:
+        calls = json.loads(path.read_text()).get("calls") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+    for call in calls:
+        code = call.get("failure_code") if isinstance(call, dict) else None
+        if code in INFRA_FAILURE_CODES:
+            return code
+    return None
+
+
+def seeds_needing_infra_rerun(manifest: dict, seeds: list[int]) -> dict[int, str]:
+    """Seeds just run whose recorded attempt hit an infrastructure failure (rerun once)."""
+    found: dict[int, str] = {}
+    for seed in seeds:
+        row = manifest["results"].get(str(seed))
+        if not row or row.get("infra_rerun"):
+            continue
+        code = infra_failure_code(Path(row["run_dir"]) if row.get("run_dir") else None)
+        if code is not None:
+            found[seed] = code
+    return found
+
+
+def infra_rerun_extras(manifest: dict, reruns: dict[int, str]) -> dict[int, dict]:
+    extras = {}
+    for seed, code in reruns.items():
+        first = manifest["results"][str(seed)]
+        print(f"seed {seed:02d}: infrastructure rerun: {code}", flush=True)
+        extras[seed] = {
+            "infra_rerun": {
+                "reason": code,
+                "first_attempt": {
+                    key: first.get(key)
+                    for key in ("run_dir", "process_exit_code", "recorded_at", "termination_reason")
+                },
+            }
+        }
+    return extras
+
+
 def record_trial(
     manifest: dict,
     manifest_path: Path,
@@ -323,6 +388,7 @@ def record_trial(
     run_dir: Path | None,
     exit_code: int,
     log_path: Path | None = None,
+    extra: dict | None = None,
 ) -> bool:
     """Score one finished seed from its own ``outcome.json`` and persist it.
 
@@ -332,10 +398,13 @@ def record_trial(
     """
     trial = read_seed_outcome(run_dir) if run_dir else None
     if trial is None:
-        print(f"seed {seed:02d}: NO ARTIFACT exit={exit_code}", flush=True)
+        suffix = " (infrastructure rerun; keeping the first attempt)" if extra else ""
+        print(f"seed {seed:02d}: NO ARTIFACT exit={exit_code}{suffix}", flush=True)
         return False
     trial["seed"] = seed
     trial["process_exit_code"] = exit_code
+    if extra:
+        trial.update(extra)
     if log_path is not None and log_path.is_file():
         log_text = log_path.read_text(errors="replace")
         trial["kit_error_lines"] = log_text.count("[Error]")
@@ -347,9 +416,14 @@ def record_trial(
     manifest["pass_rate"] = round(manifest["passes"] / manifest["trials"], 6)
     manifest["updated_at"] = now()
     write_json_atomic(manifest_path, manifest)
+    rerun_note = (
+        f" (infrastructure rerun: {extra['infra_rerun']['reason']})"
+        if extra and "infra_rerun" in extra
+        else ""
+    )
     print(
         f"seed {seed:02d}: task_success={trial['task_success']} "
-        f"program_ok={trial['program_ok']} exit={exit_code}",
+        f"program_ok={trial['program_ok']} exit={exit_code}{rerun_note}",
         flush=True,
     )
     return True
@@ -365,17 +439,22 @@ def run_batched(
     results_base: Path,
     logs: Path,
     env: dict,
+    tag: str = "",
+    extras: dict[int, dict] | None = None,
 ) -> int:
     """Run the pending seeds through ``cap-harness run-batch`` and fold in the results.
 
     The sweep is one child process that reuses its workers across seeds; each
     seed still constructs and tears down its own environment there, and each
     still lands in its own ``<results_base>/<seed>/<run-id>`` directory with its
-    own log. Only the interpreter start is shared.
+    own log. Only the interpreter start is shared. ``tag`` names a follow-up
+    sweep's own results files so the first sweep's are kept.
     """
     if not pending:
         return 0
-    results_jsonl = manifest_path.parent / "batch-results.jsonl"
+    extras = extras or {}
+    suffix = f".{tag}" if tag else ""
+    results_jsonl = manifest_path.parent / f"batch-results{suffix}.jsonl"
     command = [
         args.cap_harness,
         "run-batch",
@@ -409,7 +488,7 @@ def run_batched(
         "--results-jsonl",
         str(results_jsonl),
         "--summary",
-        str(manifest_path.parent / "batch.json"),
+        str(manifest_path.parent / f"batch{suffix}.json"),
     ]
     print(
         f"batch: {len(pending)} seed(s) on {args.workers} worker(s) -> {logs}",
@@ -450,9 +529,117 @@ def run_batched(
             run_dir=run_dir,
             exit_code=exit_code,
             log_path=logs / f"seed_{seed:02d}.log",
+            extra=extras.get(seed),
         ):
             missing += 1
     return missing
+
+
+def run_sequential(
+    args: argparse.Namespace,
+    *,
+    manifest: dict,
+    manifest_path: Path,
+    program: Path,
+    pending: list[int],
+    results_base: Path,
+    logs: Path,
+    env: dict,
+    extras: dict[int, dict] | None = None,
+) -> int:
+    """Run each pending seed in its own ``cap-harness run`` process."""
+    extras = extras or {}
+    logs.mkdir(parents=True, exist_ok=True)
+    missing_artifacts = 0
+    for seed in pending:
+        log_path = logs / f"seed_{seed:02d}.log"
+        command = [
+            args.cap_harness,
+            "run",
+            "--benchmark",
+            args.benchmark,
+            "--suite",
+            args.suite,
+            "--task-id",
+            str(args.task_id),
+            "--seed",
+            str(seed),
+            "--program",
+            str(program),
+            "--output-root",
+            str(results_base),
+            "--max-steps",
+            str(args.max_steps),
+            "--camera-width",
+            str(args.camera_width),
+            "--camera-height",
+            str(args.camera_height),
+            "--init-mode",
+            args.init_mode,
+            "--flat-run-dir",
+        ]
+        print(f"seed {seed:02d}: RUN -> {log_path}", flush=True)
+        with log_path.open("w") as log:
+            process = subprocess.run(
+                command, env=env, stdout=log, stderr=subprocess.STDOUT, text=True, check=False
+            )
+        seed_run_dir = find_run_dir(log_path.read_text(), results_base, seed)
+        if not record_trial(
+            manifest,
+            manifest_path,
+            seed=seed,
+            run_dir=seed_run_dir,
+            exit_code=process.returncode,
+            log_path=log_path,
+            extra=extras.get(seed),
+        ):
+            missing_artifacts += 1
+    return missing_artifacts
+
+
+def rerun_infra_failures(
+    args: argparse.Namespace,
+    *,
+    manifest: dict,
+    manifest_path: Path,
+    program: Path,
+    ran: list[int],
+    results_base: Path,
+    logs: Path,
+    env: dict,
+) -> None:
+    """Re-run, once, each seed whose attempt was cut short by an unreachable service.
+
+    The first attempt stays on disk (a new ``run-*`` directory is added next to it, with its
+    log under ``logs/infra_rerun/``); the second attempt's outcome is the one recorded, with
+    ``infra_rerun`` naming the reason and the first attempt. If the rerun leaves no artifact,
+    the first attempt's row is kept.
+    """
+    reruns = seeds_needing_infra_rerun(manifest, ran)
+    if not reruns:
+        return
+    extras = infra_rerun_extras(manifest, reruns)
+    seeds = sorted(reruns)
+    manifest.setdefault("infra_reruns", []).extend(
+        {"seed": seed, "reason": reruns[seed], "requested_at": now()} for seed in seeds
+    )
+    write_json_atomic(manifest_path, manifest)
+    rerun_logs = logs / INFRA_RERUN_DIR
+    rerun_logs.mkdir(parents=True, exist_ok=True)
+    common = {
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+        "program": program,
+        "pending": seeds,
+        "results_base": results_base,
+        "logs": rerun_logs,
+        "env": env,
+        "extras": extras,
+    }
+    if args.workers > 1:
+        run_batched(args, tag=INFRA_RERUN_DIR, **common)
+    else:
+        run_sequential(args, **common)
 
 
 def finish(
@@ -597,63 +784,28 @@ def main() -> int:
         if seed not in pending:
             print(f"seed {seed:02d}: SKIP matching manifest")
 
-    if args.workers > 1:
-        missing_artifacts = run_batched(
+    sweep = run_batched if args.workers > 1 else run_sequential
+    missing_artifacts = sweep(
+        args,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        program=program,
+        pending=pending,
+        results_base=results_base,
+        logs=logs,
+        env=env,
+    )
+    if not args.no_infra_rerun:
+        rerun_infra_failures(
             args,
             manifest=manifest,
             manifest_path=manifest_path,
             program=program,
-            pending=pending,
+            ran=pending,
             results_base=results_base,
             logs=logs,
             env=env,
         )
-        return finish(args, manifest, manifest_path, program, seeds, missing_artifacts, run_root)
-
-    missing_artifacts = 0
-    for seed in pending:
-        log_path = logs / f"seed_{seed:02d}.log"
-        command = [
-            args.cap_harness,
-            "run",
-            "--benchmark",
-            args.benchmark,
-            "--suite",
-            args.suite,
-            "--task-id",
-            str(args.task_id),
-            "--seed",
-            str(seed),
-            "--program",
-            str(program),
-            "--output-root",
-            str(results_base),
-            "--max-steps",
-            str(args.max_steps),
-            "--camera-width",
-            str(args.camera_width),
-            "--camera-height",
-            str(args.camera_height),
-            "--init-mode",
-            args.init_mode,
-            "--flat-run-dir",
-        ]
-        print(f"seed {seed:02d}: RUN -> {log_path}", flush=True)
-        with log_path.open("w") as log:
-            process = subprocess.run(
-                command, env=env, stdout=log, stderr=subprocess.STDOUT, text=True, check=False
-            )
-        seed_run_dir = find_run_dir(log_path.read_text(), results_base, seed)
-        if not record_trial(
-            manifest,
-            manifest_path,
-            seed=seed,
-            run_dir=seed_run_dir,
-            exit_code=process.returncode,
-            log_path=log_path,
-        ):
-            missing_artifacts += 1
-
     return finish(args, manifest, manifest_path, program, seeds, missing_artifacts, run_root)
 
 

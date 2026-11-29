@@ -24,6 +24,23 @@ _CLOSE_AFTER_RECORDING = frozenset({"behavior", "robodojo"})
 BEHAVIOR_VIDEO_FRAME_STRIDE = 3
 
 
+def _write_private_record(adapter: object | None, **fields: object) -> None:
+    """Evaluator-only record (``CAP_HARNESS_PRIVATE_DIR``); a no-op for other adapters.
+
+    Runs after the run artifacts are finalized and before the simulator closes. It never
+    raises and never writes to the run directory or the console.
+    """
+    if adapter is None or not os.environ.get("CAP_HARNESS_PRIVATE_DIR"):
+        return
+    write = getattr(adapter, "write_private_record", None)
+    if not callable(write):
+        return
+    try:
+        write(**fields)
+    except Exception:  # never let evaluator bookkeeping touch the episode
+        pass
+
+
 @dataclass(frozen=True, slots=True)
 class RunOutcome:
     run_dir: Path
@@ -451,6 +468,13 @@ def run_program(
         recorder.close_incomplete(exc, cleanup_errors=tuple(cleanup_errors))
         raise
     finally:
+        _write_private_record(
+            adapter,
+            run_dir=recorder.root,
+            program_ok=bool(execution and execution.ok and termination_reason != "step_limit"),
+            task_success=task_success,
+            termination_reason=termination_reason,
+        )
         close_adapter()
     return RunOutcome(
         run_dir=recorder.root,
